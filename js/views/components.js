@@ -119,18 +119,33 @@
     return wrap;
   }
 
-  /** Printable Emergency Kit (DOM version; styled by .kit rules in views.css). */
-  function emergencyKit() {
-    const a = VL.vault.current();
+  /** Printable Recovery Kit (DOM version; styled by .kit rules in views.css). */
+  function recoveryKit(email, code) {
     const box = (label, val, cls) => h('div', { class: 'kit__box' }, h('div', { class: 'kit__label' }, label), cls === 'line' ? h('div', { class: 'kit__line' }) : h('div', { class: 'kit__val' }, val));
     return h('div', { class: 'kit' },
-      h('h1', null, 'Vaultly Emergency Kit'), h('p', { class: 'kit__sub' }, 'Generated ' + new Date().toLocaleDateString()),
-      box('Name', a.name), box('Email', a.email), box('Secret Key', VL.vault.getSecretKey() || ''),
-      box('Master password (write it here by hand)', '', 'line'),
-      h('ol', null, h('li', null, 'Keep this page somewhere safe, away from your computer.'),
-        h('li', null, 'You need your Secret Key and master password to sign in on a new device.'),
-        h('li', null, 'Nobody can recover them for you.')));
+      h('h1', null, 'Vaultly Recovery Kit'), h('p', { class: 'kit__sub' }, 'Generated ' + new Date().toLocaleDateString()),
+      box('Account email', email), box('Recovery Code', code),
+      box('Master password (write it here by hand, or leave blank)', '', 'line'),
+      h('ol', null,
+        h('li', null, 'Keep this page somewhere safe, away from your computer.'),
+        h('li', null, 'If you forget your master password: use “Forgot master password” on the sign-in page, open the email link, and enter this Recovery Code.'),
+        h('li', null, 'Nobody, including Vaultly, can recover your data without your master password or this code.')));
   }
 
-  VL.comp = { emergencyKit, TYPE_LABEL, TYPE_ICON, avatar, strengthMeter, passwordInput, colorize, totpWidget, ring, frow, copyBtn, emptyState, field, switchEl, segmented };
+  /** Standalone HTML version for the “Download” button (the saved file isn't subject to the app's CSP). */
+  function recoveryKitHtml(email, code) {
+    const esc = (x) => String(x).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    return '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Vaultly Recovery Kit</title><style>' +
+      'body{font:16px/1.5 system-ui,sans-serif;color:#151a27;max-width:680px;margin:40px auto;padding:0 24px}h1{font-size:28px;margin:0 0 4px}.sub{color:#667085;margin:0 0 28px}' +
+      '.box{border:2px solid #151a27;border-radius:14px;padding:18px 24px;margin:16px 0}.lbl{font-size:12px;letter-spacing:.08em;text-transform:uppercase;color:#667085;margin-bottom:6px}' +
+      '.val{font:600 22px ui-monospace,Menlo,Consolas,monospace;word-break:break-all}.line{border-bottom:2px dashed #98a2b3;height:34px}ol{padding-left:20px;color:#344054}' +
+      '</style></head><body><h1>Vaultly Recovery Kit</h1><p class="sub">Generated ' + esc(new Date().toLocaleDateString()) + '</p>' +
+      '<div class="box"><div class="lbl">Account email</div><div class="val">' + esc(email) + '</div></div>' +
+      '<div class="box"><div class="lbl">Recovery Code</div><div class="val">' + esc(code) + '</div></div>' +
+      '<div class="box"><div class="lbl">Master password (write it here by hand, or leave blank)</div><div class="line"></div></div>' +
+      '<ol><li>Keep this page somewhere safe, away from your computer.</li><li>If you forget your master password: choose “Forgot master password” on the sign-in page, open the email link, then enter this Recovery Code.</li>' +
+      '<li>Nobody, including Vaultly, can recover your data without your master password or this code.</li></ol></body></html>';
+  }
+
+  VL.comp = { recoveryKit, recoveryKitHtml, TYPE_LABEL, TYPE_ICON, avatar, strengthMeter, passwordInput, colorize, totpWidget, ring, frow, copyBtn, emptyState, field, switchEl, segmented };
 })(globalThis);

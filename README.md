@@ -1,65 +1,66 @@
 # Vaultly
 
-A private, end-to-end encrypted password manager in plain HTML, CSS and JavaScript. No build step, no dependencies, no server-side storage.
+A private, end-to-end encrypted password manager in plain HTML, CSS and JavaScript: logins, passkeys, authenticator (TOTP) codes, Watchtower and a generator. No build step. The frontend is static (so it runs on **GitHub Pages**) and your encrypted vault is stored in **Supabase**, so you can sign in from any device and a cleared browser can't lose your data.
 
-## Run it
+> The earlier local-only version is preserved at the git tag `local-client`. Backups from it can be restored into this version (see *Migrating*).
+
+## Set it up (about 10 minutes)
+
+1. **Supabase project.** Create a free project at supabase.com (or use yours).
+2. **Create the tables.** Supabase dashboard → *SQL Editor* → paste all of `supabase/schema.sql` → *Run*. This creates the tables, Row Level Security policies and the account-deletion function.
+3. **Point the app at it.** `js/config.js` holds your project URL and *publishable* key. These are public by design. Never put a `service_role` / secret key in the repo.
+4. **Allow your site URL.** Dashboard → *Authentication → URL Configuration*:
+   - *Site URL*: your GitHub Pages address, e.g. `https://USERNAME.github.io/vaultly/`
+   - *Redirect URLs*: add the same URL, plus `http://localhost:5173/` for local testing.
+   
+   Without this, confirmation and password-reset emails link to the wrong place.
+5. **Email confirmation (your choice).** *Authentication → Providers → Email*. With "Confirm email" on, people confirm their address before the first sign-in (recommended if strangers will use it). Turn it off for a faster personal setup. Supabase's built-in mailer is rate-limited, so for real use configure custom SMTP.
+6. **If you use a different Supabase project**, update `js/config.js` *and* the `connect-src` host in the Content-Security-Policy in `index.html`.
+7. **Publish.** Repo → *Settings → Pages* → deploy from the `main` branch, root folder.
+
+Run locally: `node server.js` → http://localhost:5173 (passkey unlock needs `https://` or `localhost`, not `file://`).
+
+## How it protects you
+
+- Everything is encrypted **in your browser** before upload. The server stores ciphertext only (AES-256-GCM, each item bound to its id).
+- Your master password is stretched with PBKDF2-SHA-256 (650,000 iterations) and split with HKDF into two keys: an *auth key* (sent to the server as your "password", so the real one never leaves the device) and an *encryption key* (never sent).
+- A random Vault Key encrypts your data. It is stored wrapped by your encryption key and, separately, by your **Recovery Code**. Changing your password re-wraps the key; it is crash-safe.
+- Row Level Security means a signed-in user can only touch their own rows, even though the key in the page is public.
+- **Backups** (Settings → Backup & restore) are JSON files containing only ciphertext. They need your master password (as it was then) or Recovery Code to open.
+
+Honest limits:
+
+- Forget the master password **and** lose the Recovery Code → the data cannot be recovered by anyone. That is the point of end-to-end encryption. Keep a backup file and the Recovery Code in different safe places.
+- The server (and Supabase) can see your email, sign-in times and roughly how many/how large your items are.
+- Anyone who can change the files served from your site could change the code that handles your password. On GitHub Pages that is whoever controls the repo, so protect your GitHub account with 2FA. All Vaultly sites under `USERNAME.github.io` share one browser origin; don't host other untrusted apps there.
+- Passkey *items* are records in your vault. Vaultly isn't a browser extension, so it can't autofill them into other sites. Passkey *unlock* is per device and uses the WebAuthn PRF extension (needs a recent browser and authenticator).
+- I have not been able to run the app against a live Supabase from the development sandbox. The test suites run the real client code against a faithful in-memory mock of Supabase Auth and PostgREST. Do a manual smoke test (sign up, add an item, sign in elsewhere) after setup.
+
+## Migrating from the local-only version
+
+Open the old version (where the data lives) → download a backup. In this version: Settings → Backup & restore → *Restore…* → pick the file → enter the **old** master password and the **Secret Key** from your old Emergency Kit.
+
+## Features
+
+| Feature | Where |
+|---|---|
+| Accounts, sign-in from anywhere, Recovery Code, forgot-password flow | `js/vault.js`, `js/cloud.js`, `js/views/auth.js` |
+| Logins, notes, custom fields, history, strength meter, generator | `js/views/editor.js`, `detail.js`, `generator.js` |
+| Authenticator codes (RFC 6238, verified with the RFC vectors); setup key, `otpauth://`, QR image or camera | `js/totp.js`, `js/live.js` |
+| Passkeys (stored ECDSA P-256 items; device unlock via WebAuthn PRF) | `js/passkeys.js` |
+| Watchtower: weak, reused, insecure, optional breach check (k-anonymity) | `js/watchtower.js` |
+| Vaults (folders), favorites, search, trash with 30-day purge | `js/app.js` |
+| Interactive tour and Help guides (download/restore JSON, recovery, FAQ) | `js/views/tour.js`, `help.js` |
+| Backup reminders, sync status, offline handling | `js/app.js`, `js/views/backup.js` |
+| CSV import/export, light/dark/auto theme, responsive layout | `js/csv.js`, `css/` |
+
+## Tests
 
 ```bash
-node server.js          # → http://localhost:5173   (or: node server.js 8080)
-```
-
-Any static server works (`python3 -m http.server`), but **passkey unlock needs a secure context** (`https://` or `http://localhost`), so don't open `index.html` from `file://`.
-
-Run the crypto/TOTP/vault tests: `node tests/core.test.js`
-
-## What's inside
-
-| Feature | Where | Notes |
-|---|---|---|
-| **Accounts** | `js/vault.js`, `js/views/auth.js` | Multiple accounts per device. Master password **+ 128-bit Secret Key** (like 1Password's two-secret model). Emergency Kit (print/download), encrypted backup & restore, change master password, brute-force throttling. |
-| **Passwords** | `js/views/editor.js`, `detail.js`, `generator.js` | Logins with multiple URLs, custom (hidden) fields, notes, password history, large-type view, strength meter, generator (password / passphrase / PIN), clipboard auto-clear. |
-| **Authenticator codes** | `js/totp.js`, `js/live.js` | RFC 6238 TOTP (SHA-1/256/512, 6–8 digits, any period). Add via setup key, `otpauth://` link, QR image, or camera. Live countdown ring + "next" code. Verified against the RFC test vectors. |
-| **Passkeys** | `js/passkeys.js` | *Stored passkeys:* ECDSA P-256 credentials kept encrypted in the vault; "Test sign-in" runs a real WebAuthn-format assertion and verifies it. *Unlock passkey:* a genuine WebAuthn credential (Touch ID / Windows Hello / security key) using the **PRF extension** to wrap your vault key. |
-| **Watchtower** | `js/watchtower.js` | Weak, reused, old, http-only, missing-2FA, plus optional breach check via the HIBP range API (k-anonymity: only 5 hash characters leave the device). |
-| **Organisation** | `js/app.js` | Vaults (folders), favorites, categories, search (`/`), sort, trash with 30-day auto-purge. |
-| **Import / export** | `js/csv.js` | CSV import (1Password / Chrome / Bitwarden style), CSV export with formula-injection guard. |
-| **Polish** | `css/` | Light / dark / auto, six accent colours, responsive (three-pane → single-pane on phones), keyboard navigation, focus traps in dialogs, reduced-motion support. |
-
-## Security design
-
-```
-master password ─PBKDF2-SHA256 (650k)─┐
-                                      ├─HKDF→ Unlock key ─AES-GCM→ wraps Vault Key
-Secret Key (128-bit, device-local) ───┘
-Vault Key (random 256-bit) ─AES-GCM→ every item, individually (AAD = account:item id)
-Device passkey (WebAuthn PRF) ─HKDF→ second key that also wraps the Vault Key
-```
-
-- Everything is encrypted before it touches IndexedDB; the test suite and the browser test both assert no plaintext is stored.
-- A strict Content-Security-Policy (`script-src 'self'`, no inline script or style) is set in `index.html`.
-- Auto-lock on inactivity, optional lock when the tab is hidden, `Ctrl/Cmd+Shift+L` to lock instantly.
-
-## Honest limits
-
-This is a complete, working app, but it is a **single-device, browser-local** vault, not a hosted service:
-
-- No sync between devices. Use *Settings → Encrypted backup* and restore on another device with your Secret Key.
-- No browser extension, so it can't autofill other sites; stored passkeys can't be offered to websites automatically (that needs an extension or OS credential-provider integration).
-- Browser storage can be cleared by the user or the browser. **Keep backups and your Emergency Kit.**
-- It hasn't had an independent security audit. For real-world secrets, use an audited manager.
-
-## Structure
-
-```
-index.html          app shell + CSP
-server.js           zero-dependency static server
-css/                base (tokens, themes) · components · layout · views
-js/                 util · crypto · totp · generator · strength · passkeys · storage ·
-                    vault · watchtower · csv · scanner · icons · ui · live · app
-js/views/           components · generator · watchtower · detail · editor · auth · settings
-tests/core.test.js  RFC TOTP vectors, crypto round-trips, vault lifecycle, passkey signatures
+node tests/core.test.js   # crypto, TOTP vectors, full cloud flows vs the mock backend
+node tests/e2e.js         # real browser (Playwright + Chromium) against the mock backend
 ```
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT

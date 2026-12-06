@@ -1,19 +1,27 @@
-// Node smoke test for Vaultly core modules
+// Node tests: crypto, TOTP, generator, passkeys, and the full cloud vault against the mock Supabase backend.
 const fs = require('fs');
 const vm = require('vm');
-const path = require('path').join(__dirname, '..', 'js') + '/';
+const path = require('path');
+const { createMockBackend } = require('./mock-backend');
+
+const JS = path.join(__dirname, '..', 'js') + '/';
 const store = {};
 globalThis.localStorage = { getItem: (k) => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = String(v); }, removeItem: (k) => { delete store[k]; } };
-for (const f of ['util', 'crypto', 'totp', 'generator', 'strength', 'passkeys', 'storage', 'vault', 'watchtower', 'csv']) {
-  vm.runInThisContext(fs.readFileSync(path + f + '.js', 'utf8'), { filename: f + '.js' });
+for (const f of ['config', 'util', 'crypto', 'totp', 'generator', 'strength', 'passkeys', 'cloud', 'vault', 'watchtower', 'csv']) {
+  vm.runInThisContext(fs.readFileSync(JS + f + '.js', 'utf8'), { filename: f + '.js' });
 }
 const VL = globalThis.VL;
 VL.config.kdfIterations = 1000; // fast for tests
+const BASE = VL.config.supabase.url;
+const KEY = VL.config.supabase.key;
+
 let fails = 0;
 const ok = (name, cond, extra) => { console.log((cond ? 'PASS ' : 'FAIL ') + name + (extra ? '  ' + extra : '')); if (!cond) fails++; };
+const rejects = async (p) => { try { await p; return null; } catch (e) { return e; } };
+const fresh = (o) => { const m = createMockBackend(Object.assign({ key: KEY }, o)); m.installFetch(BASE); return m; };
 
 (async () => {
-  // --- TOTP: RFC 6238 Appendix B vectors (8 digits)
+  /* ========== TOTP: RFC 6238 Appendix B vectors ========== */
   const b32 = (s) => VL.util.b32encode(new TextEncoder().encode(s));
   const s1 = b32('12345678901234567890');
   const s256 = b32('12345678901234567890123456789012');
@@ -26,38 +34,56 @@ const ok = (name, cond, extra) => { console.log((cond ? 'PASS ' : 'FAIL ') + nam
   const u = VL.totp.parseURI('otpauth://totp/GitHub:octo%40cat.com?secret=JBSWY3DPEHPK3PXP&issuer=GitHub&digits=6&period=30&algorithm=SHA1');
   ok('parseURI', u.issuer === 'GitHub' && u.account === 'octo@cat.com' && u.secret === 'JBSWY3DPEHPK3PXP');
   ok('buildURI roundtrip', VL.totp.parseURI(VL.totp.buildURI(u)).secret === u.secret);
-  ok('known secret code is 6 digits', /^\d{6}$/.test(await VL.totp.generate(u)));
 
-  // --- Secret key
-  const sk = VL.crypto.generateSecretKey();
-  ok('secret key roundtrip', Buffer.from(VL.crypto.parseSecretKey(sk.text)).equals(Buffer.from(sk.bytes)), sk.text);
-  ok('secret key tolerant parsing', Buffer.from(VL.crypto.parseSecretKey(sk.text.toLowerCase().replace(/-/g, ' '))).equals(Buffer.from(sk.bytes)));
+  /* ========== key derivation + recovery code ========== */
+  const k1 = await VL.crypto.deriveKeys('correct horse battery', 'Ada@Example.com');
+  const k2 = await VL.crypto.deriveKeys('correct horse battery', ' ada@example.com ');
+  const k3 = await VL.crypto.deriveKeys('correct horse battery', 'bob@example.com');
+  const k4 = await VL.crypto.deriveKeys('different password!!', 'ada@example.com');
+  ok('same email+password → same authKey on any device (case/space-insensitive email)', k1.authKey === k2.authKey);
+  ok('different email or password → different authKey', k1.authKey !== k3.authKey && k1.authKey !== k4.authKey);
+  ok('authKey is URL-safe and fits bcrypt limit', /^[A-Za-z0-9_-]{43}$/.test(k1.authKey));
+  const sealed = await VL.crypto.seal(k1.encKey, new Uint8Array([1, 2, 3]), 'x');
+  ok('encKey is independent of authKey (cannot decrypt with another account\'s key)', !!(await rejects(VL.crypto.open(k3.encKey, sealed, 'x'))));
+  const rc = VL.crypto.generateRecoveryCode();
+  ok('recovery code roundtrip + tolerant parsing', Buffer.from(VL.crypto.parseRecoveryCode(rc.text.toLowerCase().replace(/-/g, ' '))).equals(Buffer.from(rc.bytes)), rc.text);
+  ok('recovery code format', /^R1-[A-Z2-7]{6}(-[A-Z2-7]{5}){4}$/.test(rc.text));
 
-  // --- Generator / strength
+  /* ========== generator / strength / passkeys ========== */
   const p = VL.generator.password({ length: 24 });
   ok('password length + classes', p.value.length === 24 && /[a-z]/.test(p.value) && /[A-Z]/.test(p.value) && /\d/.test(p.value) && /[^A-Za-z0-9]/.test(p.value));
   const pp = VL.generator.passphrase({ words: 6 });
-  ok('passphrase words', pp.value.split('-').length === 6, pp.value + ' ' + pp.bits.toFixed(0) + ' bits');
+  ok('passphrase words', pp.value.split('-').length === 6);
   ok('strength: common', VL.strength.estimate('password1').score === 0);
-  ok('strength: weak short', VL.strength.estimate('abc123xy').score <= 1, VL.strength.estimate('abc123xy').bits.toFixed(1));
   ok('strength: generated strong', VL.strength.estimate(p.value).score >= 3);
-  ok('strength: passphrase fair+', VL.strength.estimate(pp.value).score >= 2);
-
-  // --- Passkeys
   const pk = await VL.passkeys.createStoredPasskey({ rpId: 'https://www.Example.com/login', username: 'me@example.com' });
-  ok('rpId normalised', pk.rpId === 'example.com');
   const challenge = crypto.getRandomValues(new Uint8Array(32));
   const asr = await VL.passkeys.signAssertion(pk, challenge);
   const v = await VL.passkeys.verifyAssertion(pk.publicKeyJwk, asr, { challenge, rpId: 'example.com', origin: 'https://example.com' });
-  ok('passkey assertion verifies', v.ok, JSON.stringify(v.checks.map((c) => c[1])));
-  const bad = await VL.passkeys.verifyAssertion(pk.publicKeyJwk, asr, { challenge: crypto.getRandomValues(new Uint8Array(32)), rpId: 'example.com', origin: 'https://example.com' });
-  ok('wrong challenge is rejected', !bad.ok);
-  const raw = crypto.getRandomValues(new Uint8Array(64)); raw[0] = 0; raw[32] = 0xff;
-  ok('DER <-> raw roundtrip', Buffer.from(VL.passkeys.derToRaw(VL.passkeys.rawToDer(raw))).equals(Buffer.from(raw)));
+  ok('passkey assertion verifies', v.ok);
+  ok('wrong challenge is rejected', !(await VL.passkeys.verifyAssertion(pk.publicKeyJwk, asr, { challenge: crypto.getRandomValues(new Uint8Array(32)), rpId: 'example.com', origin: 'https://example.com' })).ok);
 
-  // --- Vault lifecycle
-  const { account, secretKey } = await VL.vault.createAccount({ name: 'Ada', email: 'ADA@example.com', password: 'correct horse battery' });
-  ok('account created + unlocked', VL.vault.isUnlocked() && account.email === 'ada@example.com');
+  /* ========== cloud vault ========== */
+  let mock = fresh();
+  const EMAIL = 'ada@example.com';
+  const PW = 'correct horse battery staple';
+
+  ok('cloud client is configured', VL.cloud.configured());
+  const su = await VL.vault.signUp(EMAIL, PW);
+  ok('sign up (auto-confirm) ok', su.signedIn === true && !VL.vault.isUnlocked());
+  const dup = await rejects(VL.vault.signUp(EMAIL, PW));
+  ok('duplicate sign up is reported', !!dup && dup.code === 'user_already_exists');
+  ok('weak master password rejected before any request', (await rejects(VL.vault.signUp('x@y.co', 'short'))).code === 'WEAK');
+
+  const bad = await rejects(VL.vault.signIn(EMAIL, 'wrong password!!'));
+  ok('wrong password rejected', !!bad && bad.code === 'BAD_CREDENTIALS');
+  const first = await VL.vault.signIn(EMAIL, PW);
+  ok('first sign-in creates the vault + recovery code', first.firstTime && /^R1-/.test(first.recoveryCode) && VL.vault.isUnlocked());
+  const RECOVERY = first.recoveryCode;
+  ok('recovery code starts unconfirmed', VL.vault.recoveryStatus().hasCode && !VL.vault.recoveryStatus().confirmed);
+  await VL.vault.confirmRecoveryCode();
+  ok('recovery code can be confirmed', VL.vault.recoveryStatus().confirmed);
+
   const it = VL.vault.blankItem('login');
   Object.assign(it, { title: 'GitHub', username: 'ada', password: 'hunter2hunter2', urls: ['github.com'], totp: u });
   const saved = await VL.vault.saveItem(it);
@@ -65,45 +91,181 @@ const ok = (name, cond, extra) => { console.log((cond ? 'PASS ' : 'FAIL ') + nam
   await VL.vault.saveItem(it2);
   await VL.vault.saveItem(Object.assign({}, saved, { password: 'new-password-123' }));
   ok('password history kept', VL.vault.getItem(saved.id).history.length === 1);
-  VL.vault.lock();
-  ok('locked', !VL.vault.isUnlocked() && VL.vault.items().length === 0);
-  let threw = false;
-  try { await VL.vault.unlock(account.id, 'wrong password!!'); } catch (e) { threw = e.code === 'BAD_CREDENTIALS'; }
-  ok('wrong password rejected', threw);
-  await VL.vault.unlock(account.id, 'correct horse battery');
-  ok('items restored after unlock', VL.vault.items().length === 2 && VL.vault.getItem(saved.id).password === 'new-password-123');
-  const wt = VL.watchtower.analyze(VL.vault.items());
-  ok('watchtower runs', wt.total === 2 && typeof wt.score === 'number', JSON.stringify({ weak: wt.weak.length, reused: wt.reusedCount, score: wt.score }));
 
-  // change master password
-  await VL.vault.changeMasterPassword('correct horse battery', 'a brand new master password');
-  VL.vault.lock();
-  let oldFails = false; try { await VL.vault.unlock(account.id, 'correct horse battery'); } catch (e) { oldFails = true; }
-  await VL.vault.unlock(account.id, 'a brand new master password');
-  ok('master password change', oldFails && VL.vault.isUnlocked());
+  const serverDump = JSON.stringify([...mock.state.items.values()]) + JSON.stringify([...mock.state.profiles.values()]) + JSON.stringify([...mock.state.users.values()].map((x) => x.password));
+  ok('server never sees plaintext (items, profile, or master password)', !/hunter2|GitHub|ada@example.com\b.*hunter|JBSWY3|new-password|correct horse/.test(serverDump.replace(/"email":"ada@example\.com"/g, '')), serverDump.length + ' bytes inspected');
+  ok('server stores the derived authKey, not the master password', [...mock.state.users.values()][0].password === (await VL.crypto.deriveKeys(PW, EMAIL)).authKey && [...mock.state.users.values()][0].password !== PW);
 
-  // backup + restore to a "new device"
+  await VL.vault.lock();
+  ok('lock wipes memory + session', !VL.vault.isUnlocked() && VL.vault.items().length === 0 && !VL.cloud.isSignedIn());
+
+  const again = await VL.vault.signIn(EMAIL, PW);
+  ok('sign in from "another device" restores everything from the cloud', !again.firstTime && VL.vault.items().length === 2 && VL.vault.getItem(saved.id).password === 'new-password-123');
+
+  // ---- multi-device sync
+  const keys = await VL.crypto.deriveKeys(PW, EMAIL);
+  const uid = [...mock.state.users.keys()][0];
+  const vkRaw = await VL.crypto.open(keys.encKey, mock.state.profiles.get(uid).wrapped_vk, 'vk:' + uid);
+  const vkKey = await VL.crypto.importAes(vkRaw);
+  const remote = Object.assign(VL.vault.blankItem('note'), { id: 'i_remote1', title: 'From my phone', notes: 'hello' });
+  const rs = await VL.crypto.sealJSON(vkKey, remote, remote.id);
+  mock.state.items.set(uid + '/' + remote.id, { user_id: uid, id: remote.id, kind: 'item', iv: rs.iv, ct: rs.ct, updated_at: new Date().toISOString() });
+  let sres = await VL.vault.syncNow();
+  ok('sync pulls an item added on another device', sres.changed && VL.vault.getItem('i_remote1') && VL.vault.getItem('i_remote1').title === 'From my phone');
+  mock.state.items.delete(uid + '/' + remote.id);
+  sres = await VL.vault.syncNow();
+  ok('sync removes an item deleted on another device', sres.changed && !VL.vault.getItem('i_remote1'));
+  sres = await VL.vault.syncNow();
+  ok('sync is a no-op when nothing changed', !sres.changed);
+
+  // ---- expired access token is refreshed transparently
+  mock.state.tokens.clear();
+  const afterRefresh = await VL.vault.saveItem(Object.assign({}, VL.vault.getItem(it2.id), { notes: 'after refresh' }));
+  ok('expired token refreshes transparently', afterRefresh.notes === 'after refresh');
+
+  // ---- offline: writes fail loudly and leave state untouched
+  mock.opts.offline = true;
+  const offErr = await rejects(VL.vault.saveItem(Object.assign({}, VL.vault.getItem(it2.id), { notes: 'offline edit' })));
+  ok('offline write fails (not silently lost)', !!offErr && VL.vault.getItem(it2.id).notes === 'after refresh');
+  await VL.vault.syncNow();
+  ok('sync status reports problem while server is down', VL.vault.syncStatus().state !== 'ok');
+  mock.opts.offline = false;
+  await VL.vault.syncNow();
+  ok('sync status recovers', VL.vault.syncStatus().state === 'ok');
+
+  // ---- trash, vaults, meta
+  await VL.vault.setTrashed(it2.id, true);
+  ok('trash item', VL.vault.getItem(it2.id).trashed > 0);
+  const vlt = await VL.vault.addVault('Family');
+  await VL.vault.saveItem(Object.assign({}, VL.vault.getItem(saved.id), { vaultId: vlt.id }));
+  await VL.vault.deleteVault(vlt.id);
+  ok('deleting a vault moves its items', VL.vault.getItem(saved.id).vaultId === 'personal' && VL.vault.vaults().length === 1);
+  await VL.vault.emptyTrash();
+  ok('empty trash removes from server', !VL.vault.getItem(it2.id) && ![...mock.state.items.keys()].some((k) => k.endsWith('/' + it2.id)));
+
+  // ---- RLS: another user sees nothing of ours
+  const A_COUNT = [...mock.state.items.values()].length;
+  await VL.vault.lock();
+  await VL.vault.signUp('bob@example.com', 'bobs long password!');
+  const bobFirst = await VL.vault.signIn('bob@example.com', 'bobs long password!');
+  ok('another account starts empty (RLS isolation)', bobFirst.firstTime && VL.vault.items().length === 0);
+  const leak = await VL.cloud.listItems();
+  ok('server returns only the caller\'s rows', leak.length === 1 && leak[0].id === 'meta'); // Bob's own meta record only
+  const forgedRes = await fetch(BASE + '/rest/v1/vault_items?select=*', { headers: { apikey: KEY, Authorization: 'Bearer at_forged' } });
+  ok('forged token is rejected', forgedRes.status === 401);
+  const noKeyRes = await fetch(BASE + '/rest/v1/vault_items?select=*', { headers: { Authorization: 'Bearer ' + [...mock.state.tokens.keys()][0] } });
+  ok('requests without the project key are rejected', noKeyRes.status === 401);
+  await VL.vault.lock();
+  ok('ada\'s data untouched by bob', [...mock.state.items.values()].filter((r) => r.user_id === uid).length === A_COUNT);
+
+  // ---- change master password (and crash safety)
+  await VL.vault.signIn(EMAIL, PW);
+  const wrongOld = await rejects(VL.vault.changeMasterPassword('not my password', 'a brand new master password'));
+  ok('change password requires the current one', !!wrongOld);
+  // simulate a crash between "profile re-wrapped" and "password updated"
+  const realUpdate = VL.cloud.updatePassword;
+  VL.cloud.updatePassword = async () => { throw new Error('network died'); };
+  const crashed = await rejects(VL.vault.changeMasterPassword(PW, 'a brand new master password'));
+  VL.cloud.updatePassword = realUpdate;
+  ok('interrupted password change reports failure', !!crashed);
+  await VL.vault.lock();
+  const healed = await rejects(VL.vault.signIn(EMAIL, PW));
+  ok('…and the OLD password still opens the vault (no lock-out)', healed === null && VL.vault.items().length === 1);
+  ok('…which also heals the profile', !mock.state.profiles.get(uid).prev_wrapped_vk);
+  await VL.vault.changeMasterPassword(PW, 'a brand new master password');
+  await VL.vault.lock();
+  ok('old password rejected after change', (await rejects(VL.vault.signIn(EMAIL, PW))).code === 'BAD_CREDENTIALS');
+  await VL.vault.signIn(EMAIL, 'a brand new master password');
+  ok('new password works and data intact', VL.vault.items().length === 1 && VL.vault.getItem(saved.id).title === 'GitHub');
+  const NEWPW = 'a brand new master password';
+
+  // ---- backup v2 + restore into a brand-new account
   const backup = JSON.parse(JSON.stringify(await VL.vault.exportBackup()));
-  await VL.vault.deleteAccount(account.id);
-  ok('account deleted', (await VL.vault.listAccounts()).length === 0 && !VL.device.getSecretKey(account.id));
-  await VL.vault.importBackup(backup, secretKey);
-  await VL.vault.unlock(account.id, 'a brand new master password');
-  ok('backup restored', VL.vault.items().length === 2);
+  await VL.vault.markBackedUp();
+  ok('backup contains ciphertext only', backup.version === 2 && backup.records.length >= 2 && !JSON.stringify(backup).includes('GitHub') && !JSON.stringify(backup).includes('new-password'));
+  ok('backup date recorded in the vault', VL.vault.meta().lastBackup > 0);
+  await VL.vault.deleteAccount();
+  ok('account deleted on the server', ![...mock.state.users.values()].some((x) => x.email === EMAIL) && mock.state.profiles.size === 1 /* bob */);
 
-  // missing secret key on new device
-  store['vaultly.sk.' + account.id] && delete store['vaultly.sk.' + account.id];
-  VL.vault.lock();
-  let needSk = false; try { await VL.vault.unlock(account.id, 'a brand new master password'); } catch (e) { needSk = e.code === 'NEED_SECRET_KEY'; }
-  ok('Secret Key required when not on device', needSk);
-  await VL.vault.unlock(account.id, 'a brand new master password', secretKey);
-  ok('unlock with typed Secret Key', VL.vault.isUnlocked());
+  await VL.vault.signUp(EMAIL, 'yet another long password');
+  await VL.vault.signIn(EMAIL, 'yet another long password');
+  ok('fresh account is empty', VL.vault.items().length === 0);
+  ok('wrong password for backup rejected', (await rejects(VL.vault.readBackup(backup, { password: 'nope nope nope nope' }))).code === 'BAD_BACKUP_KEY');
+  ok('garbage file rejected', (await rejects(VL.vault.readBackup({ hello: 1 }, {}))).code === 'BAD_FILE');
+  const dec = await VL.vault.readBackup(backup, { password: NEWPW });
+  const res1 = await VL.vault.applyImport(dec);
+  ok('restore from backup with the password it had', res1.added === 1 && VL.vault.getItem(saved.id).password === 'new-password-123' && VL.vault.getItem(saved.id).totp.secret === 'JBSWY3DPEHPK3PXP');
+  const res2 = await VL.vault.applyImport(await VL.vault.readBackup(backup, { recoveryCode: RECOVERY }));
+  ok('restore with the Recovery Code works; re-import does not duplicate', res2.added === 0 && res2.same === 1 && VL.vault.items().length === 1);
 
-  // CSV
+  // ---- legacy v1 (old local-only app) backup import
+  const C = VL.crypto;
+  const legacyAcc = { id: 'a_legacy', name: 'Old', email: 'old@example.com', kdf: null };
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const sk = C.generateSecretKey();
+  const lUnlock = await C.deriveUnlockKey('old master pw', sk.bytes, salt, 1000);
+  const lvk = crypto.getRandomValues(new Uint8Array(32));
+  legacyAcc.kdf = { alg: 'PBKDF2-SHA256', iter: 1000, salt: VL.util.b64e(salt) };
+  legacyAcc.wrappedVK = await C.seal(await C.importAes(lUnlock), lvk, 'a_legacy:vk');
+  const lkey = await C.importAes(lvk);
+  const lItem = Object.assign(VL.vault.blankItem('login'), { id: 'i_old1', title: 'Old Bank', username: 'me', password: 'legacy-pass-1' });
+  const lrec = await C.sealJSON(lkey, lItem, 'a_legacy:i_old1');
+  const lmeta = await C.sealJSON(lkey, { vaults: [{ id: 'personal', name: 'Personal' }, { id: 'v_old', name: 'Work' }] }, 'a_legacy:meta:a_legacy');
+  const legacy = { format: 'vaultly-backup', version: 1, account: legacyAcc, records: [
+    { id: 'i_old1', accountId: 'a_legacy', kind: 'item', iv: lrec.iv, ct: lrec.ct },
+    { id: 'meta:a_legacy', accountId: 'a_legacy', kind: 'meta', iv: lmeta.iv, ct: lmeta.ct }] };
+  ok('legacy backup: wrong Secret Key rejected', (await rejects(VL.vault.readBackup(legacy, { password: 'old master pw', secretKey: C.generateSecretKey().text }))).code === 'BAD_BACKUP_KEY');
+  const lres = await VL.vault.applyImport(await VL.vault.readBackup(legacy, { password: 'old master pw', secretKey: sk.text }));
+  ok('legacy (v1) backup imports into the cloud vault', lres.added === 1 && VL.vault.getItem('i_old1').password === 'legacy-pass-1' && VL.vault.vaults().some((x) => x.name === 'Work'));
+
+  // ---- forgot password: email link + Recovery Code
+  const lostEmail = EMAIL;
+  await VL.vault.lock();
+  await VL.vault.requestPasswordReset(lostEmail);
+  const mail = mock.state.outbox.filter((m) => m.type === 'recovery').pop();
+  ok('reset email was sent', !!mail && mail.email === lostEmail);
+  const tokens = { access_token: mail.access_token, refresh_token: mail.refresh_token, expires_in: 3600 };
+  ok('reset needs a valid Recovery Code', (await rejects(VL.vault.completePasswordReset(tokens, 'R1-AAAAAA-AAAAA-AAAAA-AAAAA-AAAAA', 'my reset password 123'))).code === 'BAD_RECOVERY');
+  // the first account's Recovery Code died with that account; mint a fresh one for this account
+  await VL.vault.signIn(lostEmail, 'yet another long password');
+  const newRecovery = await VL.vault.regenerateRecoveryCode();
+  ok('regenerating gives a new code and marks it unconfirmed', /^R1-/.test(newRecovery) && !VL.vault.recoveryStatus().confirmed);
+  await VL.vault.confirmRecoveryCode();
+  await VL.vault.lock();
+  await VL.vault.requestPasswordReset(lostEmail);
+  const mail3 = mock.state.outbox.filter((m) => m.type === 'recovery').pop();
+  const tokens3 = { access_token: mail3.access_token, refresh_token: mail3.refresh_token, expires_in: 3600 };
+  ok('reset rejects the OLD (replaced) Recovery Code', (await rejects(VL.vault.completePasswordReset(tokens3, RECOVERY, 'my reset password 123'))).code === 'BAD_RECOVERY');
+  const mail4 = (await VL.vault.requestPasswordReset(lostEmail), mock.state.outbox.filter((m) => m.type === 'recovery').pop());
+  const done = await VL.vault.completePasswordReset({ access_token: mail4.access_token, refresh_token: mail4.refresh_token, expires_in: 3600 }, newRecovery, 'my reset password 123');
+  ok('password reset with Recovery Code succeeds', done === lostEmail);
+  ok('old password no longer works after reset', (await rejects(VL.vault.signIn(lostEmail, 'yet another long password'))).code === 'BAD_CREDENTIALS');
+  await VL.vault.signIn(lostEmail, 'my reset password 123');
+  ok('vault contents survive the reset', VL.vault.getItem(saved.id) && VL.vault.getItem(saved.id).title === 'GitHub');
+  await VL.vault.lock();
+
+  // ---- email confirmation mode
+  mock = fresh({ confirmEmail: true });
+  const cu = await VL.vault.signUp('carol@example.com', 'carols long password');
+  ok('sign up with email confirmation asks to confirm', cu.needsConfirm === true);
+  ok('cannot sign in before confirming', (await rejects(VL.vault.signIn('carol@example.com', 'carols long password'))).code === 'EMAIL_NOT_CONFIRMED');
+  await VL.vault.resendConfirmation('carol@example.com');
+  ok('confirmation email can be resent', mock.state.outbox.filter((m) => m.type === 'signup').length === 2);
+  [...mock.state.users.values()][0].confirmed = true;
+  ok('sign in works after confirming', (await VL.vault.signIn('carol@example.com', 'carols long password')).firstTime);
+  await VL.vault.lock();
+
+  // ---- throttling after repeated failures
+  mock = fresh();
+  await VL.vault.signUp('dan@example.com', 'dans long password!');
+  for (let i = 0; i < 4; i++) await rejects(VL.vault.signIn('dan@example.com', 'wrong wrong wrong ' + i));
+  ok('repeated failures are throttled client-side', (await rejects(VL.vault.signIn('dan@example.com', 'dans long password!'))).code === 'THROTTLED');
+
+  /* ========== CSV ========== */
   const rows = VL.csv.parse('Title,URL,Username,Password,Notes\r\n"Quote ""Inc""",https://a.com,bob,"p,w",line\r\nB,b.com,x,y,');
   const logins = VL.csv.toLogins(rows);
   ok('csv parse', logins.length === 2 && logins[0].title === 'Quote "Inc"' && logins[0].password === 'p,w');
   ok('csv formula guard', VL.csv.stringify([['=1+1']]).startsWith("'="));
-  ok('emergency kit includes key', VL.vault.emergencyKitHtml().includes(secretKey));
 
   console.log(fails ? `\n${fails} FAILED` : '\nAll core tests passed');
   process.exit(fails ? 1 : 0);

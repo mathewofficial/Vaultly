@@ -2,7 +2,8 @@
 (function (g) {
   'use strict';
   const VL = (g.VL = g.VL || {});
-  VL.config = { kdfIterations: 650000 };
+  VL.config = VL.config || {};
+  VL.config.kdfIterations = 650000;
 
   const enc = new TextEncoder();
   const dec = new TextDecoder();
@@ -133,7 +134,7 @@
   const PREF_KEY = 'vaultly.prefs.v1';
   const DEFAULT_PREFS = {
     theme: 'auto', accent: 'blue', autolockMin: 5, lockOnHide: false,
-    clipboardClearSec: 30, lastAccountId: null, sort: 'updated',
+    clipboardClearSec: 30, sort: 'updated', backupNudgeUntil: 0,
   };
   function ls() { try { return g.localStorage || null; } catch (e) { return null; } }
   let prefCache = null;
@@ -152,10 +153,14 @@
       try { ls().setItem(PREF_KEY, JSON.stringify(prefCache)); } catch (e) { /* ignore */ }
     },
   };
+  /* Per-device, non-secret conveniences. Nothing here is needed to recover an account:
+   * the vault itself lives in the cloud. Passkey entries are sealed under the passkey's own secret. */
+  const store = (k, v) => { try { if (v == null) ls().removeItem(k); else ls().setItem(k, v); } catch (e) { /* ignore */ } };
   VL.device = {
-    getSecretKey(id) { try { return ls().getItem('vaultly.sk.' + id) || null; } catch (e) { return null; } },
-    setSecretKey(id, sk) { try { ls().setItem('vaultly.sk.' + id, sk); } catch (e) { /* ignore */ } },
-    removeSecretKey(id) { try { ls().removeItem('vaultly.sk.' + id); } catch (e) { /* ignore */ } },
+    getEmail() { try { return ls().getItem('vaultly.email') || ''; } catch (e) { return ''; } },
+    setEmail(email) { store('vaultly.email', email || null); },
+    getPasskeys(email) { try { return JSON.parse(ls().getItem('vaultly.dpk.' + String(email).toLowerCase()) || '[]'); } catch (e) { return []; } },
+    setPasskeys(email, list) { store('vaultly.dpk.' + String(email).toLowerCase(), list && list.length ? JSON.stringify(list) : null); },
   };
 
   VL.util = {

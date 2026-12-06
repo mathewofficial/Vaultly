@@ -1,29 +1,36 @@
-/* Vaultly — vault session, accounts and item operations
+/* Vaultly — vault session: accounts, sync, items, backups, recovery
  *
- * Key hierarchy
- *   master password ─PBKDF2─┐
- *                           ├─HKDF→ Account Unlock Key (AUK) ─AES-GCM→ wraps Vault Key (VK)
- *   Secret Key (128-bit) ───┘
- *   VK (random 256-bit AES-GCM) encrypts every item individually (AAD = accountId:itemId)
- *   Optional: a device passkey (WebAuthn PRF) derives a second key that also wraps the VK.
- */
+ * Key hierarchy (everything is encrypted in the browser; the server only stores ciphertext)
+ *   master password ─PBKDF2(salt = f(email))─▶ master key ─HKDF─▶ authKey  (sent to the server as the "password")
+ *                                                          └─HKDF─▶ encKey   (never leaves the browser)
+ *   Vault Key (random 256-bit AES-GCM) ── wrapped by encKey          → profiles.wrapped_vk
+ *                                      └─ wrapped by Recovery Code   → profiles.recovery_wrapped_vk (optional)
+ *   Every item is sealed with the Vault Key (AAD = item id) and stored as a row in vault_items.
+ *   Optional device passkey (WebAuthn PRF) seals {authKey, vault key} for one-touch unlock on that device. */
 (function (g) {
   'use strict';
   const VL = (g.VL = g.VL || {});
-  const { enc, b64e, b64d, randomBytes, uid } = VL.util;
+  const { b64e, b64d, randomBytes, uid } = VL.util;
   const C = VL.crypto;
-  const ST = VL.storage;
+  const cloud = () => VL.cloud;
 
   const COLORS = ['#3b6cf6', '#7c5cf5', '#12a36b', '#e8730c', '#e0386b', '#0e9fb5', '#b45309', '#6d28d9'];
   const TRASH_DAYS = 30;
-  const state = { account: null, vk: null, items: new Map(), meta: null, corrupt: 0 };
+  const DEFAULT_META = () => ({ vaults: [{ id: 'personal', name: 'Personal' }], recoveryAck: null, lastBackup: null, tourDone: false });
+
+  const state = { user: null, vk: null, authKey: null, profile: null, items: new Map(), meta: null, sig: new Map(), corrupt: 0 };
+  const syncInfo = { state: 'ok', last: 0, message: '' };
+  const syncListeners = new Set();
+  let writeSeq = 0;
+  let syncing = false;
   let failures = 0;
   let blockedUntil = 0;
 
-  const isUnlocked = () => !!(state.vk && state.account);
-  function need() { if (!isUnlocked()) throw new Error('The vault is locked.'); }
-  const aadFor = (accId, id) => accId + ':' + id;
   const err = (msg, code) => Object.assign(new Error(msg), { code });
+  const isUnlocked = () => !!(state.vk && state.user);
+  function need() { if (!isUnlocked()) throw err('The vault is locked.', 'LOCKED'); }
+  const normEmail = (e) => String(e || '').trim().toLowerCase();
+  const validEmail = (e) => /^\S+@\S+\.\S+$/.test(e);
 
   function checkThrottle() {
     const left = Math.ceil((blockedUntil - Date.now()) / 1000);
@@ -31,190 +38,291 @@
   }
   function recordFailure() {
     failures++;
-    if (failures >= 3) blockedUntil = Date.now() + Math.min(30, Math.pow(2, failures - 3)) * 1000;
+    if (failures >= 4) blockedUntil = Date.now() + Math.min(30, Math.pow(2, failures - 4)) * 1000;
   }
 
-  async function unwrapVaultKey(account, password, skBytes) {
-    const raw = await C.deriveUnlockKey(password, skBytes, b64d(account.kdf.salt), account.kdf.iter);
-    return C.open(await C.importAes(raw), account.wrappedVK, account.id + ':vk');
+  /* ---------- sync status ---------- */
+  function setSync(st, message) {
+    if (syncInfo.state === st && !message && st === 'ok') { syncInfo.last = Date.now(); return; }
+    syncInfo.state = st; syncInfo.message = message || ''; if (st === 'ok') syncInfo.last = Date.now();
+    syncListeners.forEach((fn) => { try { fn(Object.assign({}, syncInfo)); } catch (e) { /* ignore */ } });
+  }
+  const EXPIRED = new Set(['NO_SESSION', 'bad_jwt', 'session_not_found', 'refresh_token_not_found', 'session_expired', 'refresh_token_already_used']);
+  const sessionLost = (e) => e && (EXPIRED.has(e.code) || (e.status === 401 && e.code !== 'OFFLINE'));
+
+  /* ---------- records ---------- */
+  async function sealRecord(id, kind, obj) {
+    const s = await C.sealJSON(state.vk, obj, id);
+    return { id, kind, iv: s.iv, ct: s.ct };
+  }
+  async function writeRecords(recs) {
+    writeSeq++;
+    try { await cloud().upsertItems(recs); } catch (e) { if (sessionLost(e)) setSync('expired', e.message); throw e; } finally { writeSeq++; }
+    for (const r of recs) state.sig.set(r.id, r.iv);
+  }
+  async function persistItems(list) { await writeRecords(await Promise.all(list.map((it) => sealRecord(it.id, 'item', it)))); }
+  async function persistMetaObj(meta) { await writeRecords([await sealRecord('meta', 'meta', meta)]); }
+  async function updateMeta(mutator) {
+    need();
+    const next = JSON.parse(JSON.stringify(state.meta));
+    mutator(next);
+    await persistMetaObj(next);
+    state.meta = next;
   }
 
-  /* ---------- persistence of items ---------- */
-  async function persistItem(item) {
-    const sealed = await C.sealJSON(state.vk, item, aadFor(state.account.id, item.id));
-    await ST.putRecord({ id: item.id, accountId: state.account.id, kind: 'item', iv: sealed.iv, ct: sealed.ct, updated: item.updated });
-  }
-  async function persistMeta() {
-    const id = 'meta:' + state.account.id;
-    const sealed = await C.sealJSON(state.vk, state.meta, aadFor(state.account.id, id));
-    await ST.putRecord({ id, accountId: state.account.id, kind: 'meta', iv: sealed.iv, ct: sealed.ct, updated: Date.now() });
-  }
-
-  async function load(account, vkRaw) {
-    const vk = await C.importAes(vkRaw, true);
-    const recs = await ST.listRecords(account.id);
+  async function loadAll() {
+    const rows = await cloud().listItems();
     const items = new Map();
+    const sig = new Map();
     let meta = null;
     let bad = 0;
-    for (const r of recs) {
+    for (const r of rows) {
+      sig.set(r.id, r.iv);
       try {
-        const obj = await C.openJSON(vk, r, aadFor(account.id, r.id));
+        const obj = await C.openJSON(state.vk, r, r.id);
         if (r.kind === 'meta') meta = obj; else items.set(obj.id, obj);
       } catch (e) { bad++; }
     }
-    state.account = account;
-    state.vk = vk;
-    state.items = items;
-    state.meta = meta || { vaults: [{ id: 'personal', name: 'Personal' }] };
-    state.corrupt = bad;
-    VL.prefs.set('lastAccountId', account.id);
+    state.items = items; state.sig = sig; state.corrupt = bad;
+    state.meta = Object.assign(DEFAULT_META(), meta || {});
+    if (!meta) await persistMetaObj(state.meta);
     // auto-purge old trash
     const cutoff = Date.now() - TRASH_DAYS * 86400000;
-    for (const it of Array.from(items.values())) {
-      if (it.trashed && it.trashed < cutoff) { items.delete(it.id); await ST.deleteRecord(it.id); }
+    const old = Array.from(items.values()).filter((it) => it.trashed && it.trashed < cutoff).map((it) => it.id);
+    if (old.length) {
+      try { await cloud().deleteItems(old); old.forEach((id) => { items.delete(id); sig.delete(id); }); } catch (e) { /* retry next time */ }
     }
   }
 
-  /* ---------- accounts ---------- */
-  async function listAccounts() {
-    return (await ST.listAccounts()).sort((a, b) => a.created - b.created);
+  /** Pull remote changes (other devices). Returns {changed}. */
+  async function syncNow() {
+    if (!isUnlocked() || syncing) return { changed: false };
+    syncing = true;
+    const seq = writeSeq;
+    try {
+      const rows = await cloud().listItems();
+      const decoded = [];
+      for (const r of rows) {
+        if (state.sig.get(r.id) === r.iv) continue;
+        try { decoded.push({ r, obj: await C.openJSON(state.vk, r, r.id) }); } catch (e) { /* undecryptable: skip */ }
+      }
+      if (seq !== writeSeq || !isUnlocked()) return { changed: false }; // a local write happened meanwhile; next poll will catch up
+      let changed = false;
+      const seen = new Set(rows.map((r) => r.id));
+      for (const { r, obj } of decoded) {
+        if (r.kind === 'meta') state.meta = Object.assign(DEFAULT_META(), obj); else state.items.set(obj.id, obj);
+        state.sig.set(r.id, r.iv); changed = true;
+      }
+      for (const id of Array.from(state.sig.keys())) {
+        if (!seen.has(id)) { state.sig.delete(id); state.items.delete(id); changed = true; }
+      }
+      setSync('ok');
+      return { changed };
+    } catch (e) {
+      setSync(sessionLost(e) ? 'expired' : e.code === 'OFFLINE' ? 'offline' : 'error', e.message);
+      return { changed: false, error: e };
+    } finally { syncing = false; }
   }
 
-  async function createAccount({ name, email, password }) {
-    name = String(name || '').trim();
-    email = String(email || '').trim().toLowerCase();
-    if (!name) throw new Error('Enter your name.');
-    if (!/^\S+@\S+\.\S+$/.test(email)) throw new Error('Enter a valid email address.');
-    if (String(password || '').length < 10) throw new Error('Your master password must be at least 10 characters.');
-    const existing = await listAccounts();
-    if (existing.some((a) => a.email === email)) throw new Error('An account for this email already exists on this device.');
+  /* ---------- account: sign up / sign in ---------- */
+  async function signUp(email, password) {
+    email = normEmail(email);
+    if (!validEmail(email)) throw err('Enter a valid email address.', 'BAD_EMAIL');
+    if (String(password || '').length < 10) throw err('Your master password must be at least 10 characters.', 'WEAK');
+    const r = await cloud().signUp(email, (await C.deriveKeys(password, email)).authKey);
+    VL.device.setEmail(email);
+    cloud().clear(); // sign in explicitly so the vault gets set up in one place
+    return { signedIn: r.signedIn, needsConfirm: !r.signedIn };
+  }
+  const resendConfirmation = (email) => cloud().resend(normEmail(email));
 
-    const id = uid('a');
-    const salt = randomBytes(16);
-    const iter = VL.config.kdfIterations;
-    const sk = C.generateSecretKey();
-    const unlockRaw = await C.deriveUnlockKey(password, sk.bytes, salt, iter);
-    const vkRaw = randomBytes(32);
-    const wrappedVK = await C.seal(await C.importAes(unlockRaw), vkRaw, id + ':vk');
-    const account = {
-      id, version: 1, name, email, color: COLORS[existing.length % COLORS.length], created: Date.now(),
-      kdf: { alg: 'PBKDF2-SHA256', iter, salt: b64e(salt) }, wrappedVK, passkeys: [],
-    };
-    await ST.putAccount(account);
-    VL.device.setSecretKey(id, sk.text);
-    state.account = account;
+  async function begin(user, profile, vkRaw, authKey) {
+    state.user = { id: user.id, email: user.email, name: user.email.split('@')[0], color: COLORS[VL.util.hashHue(user.email) % COLORS.length], created: user.created_at ? Date.parse(user.created_at) : Date.now() };
     state.vk = await C.importAes(vkRaw, true);
-    state.items = new Map();
-    state.meta = { vaults: [{ id: 'personal', name: 'Personal' }] };
-    state.corrupt = 0;
-    await persistMeta();
-    VL.prefs.set('lastAccountId', id);
-    failures = 0;
-    return { account, secretKey: sk.text };
+    state.authKey = authKey;
+    state.profile = profile;
+    await loadAll();
+    VL.device.setEmail(user.email);
+    setSync('ok');
   }
 
-  async function unlock(accountId, password, secretKeyText) {
-    checkThrottle();
-    const account = await ST.getAccount(accountId);
-    if (!account) throw new Error('That account no longer exists on this device.');
-    const skText = secretKeyText || VL.device.getSecretKey(accountId);
-    if (!skText) throw err('Enter your Secret Key to sign in on this device.', 'NEED_SECRET_KEY');
-    let skBytes;
-    try { skBytes = C.parseSecretKey(skText); } catch (e) { throw err('That Secret Key is not valid. It looks like V1-XXXXXX-XXXXX-XXXXX-XXXXX-XXXXX.', 'BAD_SECRET_KEY'); }
-    let vkRaw;
-    try { vkRaw = await unwrapVaultKey(account, password, skBytes); } catch (e) {
-      recordFailure();
-      throw err('Incorrect master password' + (secretKeyText ? ' or Secret Key' : '') + '.', 'BAD_CREDENTIALS');
+  async function unwrapProfile(profile, keys, userId) {
+    try {
+      const raw = await C.open(keys.encKey, profile.wrapped_vk, 'vk:' + userId);
+      if (profile.prev_wrapped_vk) cloud().updateProfile({ prev_wrapped_vk: null }).catch(() => {});
+      return raw;
+    } catch (e) {
+      // A password change that was interrupted half-way: the old wrap still matches the password in use.
+      if (profile.prev_wrapped_vk) {
+        try {
+          const raw = await C.open(keys.encKey, profile.prev_wrapped_vk, 'vk:' + userId);
+          await cloud().updateProfile({ wrapped_vk: profile.prev_wrapped_vk, prev_wrapped_vk: null });
+          profile.wrapped_vk = profile.prev_wrapped_vk; profile.prev_wrapped_vk = null;
+          return raw;
+        } catch (e2) { /* fall through */ }
+      }
+      throw err('Your vault key could not be unlocked with this password. If you changed your password on another device, use that one, or reset with your Recovery Code.', 'VK_UNWRAP');
+    }
+  }
+
+  async function signInWithKeys(email, keys, knownVk) {
+    try { await cloud().signIn(email, keys.authKey); } catch (e) {
+      if (e.code === 'invalid_credentials' || (e.status === 400 && /invalid login/i.test(e.message))) { recordFailure(); throw err('Incorrect email or master password.', 'BAD_CREDENTIALS'); }
+      if (e.code === 'email_not_confirmed' || /not confirmed/i.test(e.message)) throw err('Please confirm your email first. Check your inbox for the link from Vaultly.', 'EMAIL_NOT_CONFIRMED');
+      throw e;
     }
     failures = 0;
-    if (secretKeyText) VL.device.setSecretKey(accountId, C.formatSecretKey(skBytes));
-    await load(account, vkRaw);
-    return account;
-  }
-
-  async function unlockWithPasskey(accountId) {
-    const account = await ST.getAccount(accountId);
-    if (!account) throw new Error('That account no longer exists on this device.');
-    if (!account.passkeys || !account.passkeys.length) throw new Error('No passkey is set up for this account on this device.');
-    const { id, prfOutput } = await VL.passkeys.unlockWithDevicePasskey(account.passkeys);
-    const entry = account.passkeys.find((p) => p.id === id);
-    if (!entry) throw new Error('That passkey is not registered for this account.');
-    const key = await C.importAes(await C.hkdf(prfOutput, enc.encode(accountId), 'vaultly/passkey-unlock/v1', 32));
+    const user = cloud().user();
+    let profile = await cloud().getProfile();
+    let recoveryCode = null;
     let vkRaw;
-    try { vkRaw = await C.open(key, entry.wrapped, accountId + ':vk-pk:' + id); } catch (e) { throw new Error('The passkey could not unlock this vault.'); }
-    await load(account, vkRaw);
-    return account;
+    if (!profile) { // first sign-in ever: create the vault
+      vkRaw = randomBytes(32);
+      const rec = C.generateRecoveryCode();
+      const row = {
+        email, kdf: 'pbkdf2-sha256-v2',
+        wrapped_vk: await C.seal(keys.encKey, vkRaw, 'vk:' + user.id),
+        recovery_wrapped_vk: await C.seal(await C.recoveryKey(rec.bytes, email), vkRaw, 'vkr:' + user.id),
+      };
+      try { await cloud().createProfile(row); profile = Object.assign({ user_id: user.id }, row); recoveryCode = rec.text; } catch (e) {
+        profile = await cloud().getProfile(); // another device won the race
+        if (!profile) throw e;
+        vkRaw = null;
+      }
+    }
+    if (!vkRaw) vkRaw = knownVk || await unwrapProfile(profile, keys, user.id);
+    await begin(user, profile, vkRaw, keys.authKey);
+    if (recoveryCode) await updateMeta((m) => { m.recoveryAck = false; });
+    return { firstTime: !!recoveryCode, recoveryCode };
   }
 
-  function lock() {
-    state.account = null; state.vk = null; state.items = new Map(); state.meta = null;
+  async function signIn(email, password) {
+    checkThrottle();
+    email = normEmail(email);
+    if (!validEmail(email)) throw err('Enter a valid email address.', 'BAD_EMAIL');
+    if (!password) throw err('Enter your master password.', 'NO_PASSWORD');
+    return signInWithKeys(email, await C.deriveKeys(password, email));
+  }
+
+  async function lock() {
+    const wasIn = cloud().isSignedIn();
+    state.user = null; state.vk = null; state.authKey = null; state.profile = null; state.items = new Map(); state.meta = null; state.sig = new Map();
+    if (wasIn) cloud().signOut().catch(() => {}); else cloud().clear();
   }
 
   async function verifyMasterPassword(pw) {
     need();
     try {
-      const sk = VL.device.getSecretKey(state.account.id);
-      if (!sk) return false;
-      await unwrapVaultKey(state.account, pw, C.parseSecretKey(sk));
+      const keys = await C.deriveKeys(pw, state.user.email);
+      await C.open(keys.encKey, state.profile.wrapped_vk, 'vk:' + state.user.id);
       return true;
     } catch (e) { return false; }
   }
 
+  const exportVkRaw = async () => new Uint8Array(await g.crypto.subtle.exportKey('raw', state.vk));
+
   async function changeMasterPassword(oldPw, newPw) {
     need();
     if (String(newPw).length < 10) throw new Error('Your new master password must be at least 10 characters.');
-    const acc = state.account;
-    const skText = VL.device.getSecretKey(acc.id);
-    if (!skText) throw err('Secret Key not found on this device.', 'NEED_SECRET_KEY');
-    const skBytes = C.parseSecretKey(skText);
+    const email = state.user.email;
+    const profile = (await cloud().getProfile()) || state.profile;
+    const oldKeys = await C.deriveKeys(oldPw, email);
     let vkRaw;
-    try { vkRaw = await unwrapVaultKey(acc, oldPw, skBytes); } catch (e) { throw new Error('Your current master password is incorrect.'); }
-    const salt = randomBytes(16);
-    const iter = VL.config.kdfIterations;
-    const raw = await C.deriveUnlockKey(newPw, skBytes, salt, iter);
-    const wrappedVK = await C.seal(await C.importAes(raw), vkRaw, acc.id + ':vk');
-    const next = Object.assign({}, acc, { kdf: { alg: 'PBKDF2-SHA256', iter, salt: b64e(salt) }, wrappedVK });
-    await ST.putAccount(next);
-    state.account = next;
+    try { vkRaw = await C.open(oldKeys.encKey, profile.wrapped_vk, 'vk:' + state.user.id); } catch (e) { throw new Error('Your current master password is incorrect.'); }
+    const newKeys = await C.deriveKeys(newPw, email);
+    const wrapped = await C.seal(newKeys.encKey, vkRaw, 'vk:' + state.user.id);
+    // Order matters: keep the old wrap until the password change is confirmed, so a crash can never lock you out.
+    await cloud().updateProfile({ prev_wrapped_vk: profile.wrapped_vk, wrapped_vk: wrapped });
+    await cloud().updatePassword(newKeys.authKey);
+    await cloud().updateProfile({ prev_wrapped_vk: null }).catch(() => {});
+    state.profile = Object.assign({}, profile, { wrapped_vk: wrapped, prev_wrapped_vk: null });
+    state.authKey = newKeys.authKey;
+    VL.device.setPasskeys(email, []); // device passkeys were sealed with the old password's auth key
   }
 
-  async function updateProfile({ name }) {
+  /* ---------- recovery code ---------- */
+  const recoveryStatus = () => ({ hasCode: !!(state.profile && state.profile.recovery_wrapped_vk), confirmed: !!(state.meta && state.meta.recoveryAck) });
+
+  async function regenerateRecoveryCode() {
     need();
-    const next = Object.assign({}, state.account, { name: String(name || '').trim() || state.account.name });
-    await ST.putAccount(next);
-    state.account = next;
+    const rec = C.generateRecoveryCode();
+    const wrapped = await C.seal(await C.recoveryKey(rec.bytes, state.user.email), await exportVkRaw(), 'vkr:' + state.user.id);
+    await cloud().updateProfile({ recovery_wrapped_vk: wrapped });
+    state.profile = Object.assign({}, state.profile, { recovery_wrapped_vk: wrapped });
+    await updateMeta((m) => { m.recoveryAck = false; });
+    return rec.text;
   }
+  const confirmRecoveryCode = () => updateMeta((m) => { m.recoveryAck = true; });
+
+  /* ---------- forgot password (email link + Recovery Code) ---------- */
+  const requestPasswordReset = (email) => cloud().recover(normEmail(email));
+
+  async function completePasswordReset(tokens, recoveryCodeText, newPassword) {
+    if (String(newPassword).length < 10) throw err('Your new master password must be at least 10 characters.', 'WEAK');
+    const user = await cloud().adoptSession(tokens);
+    const email = normEmail(user.email);
+    const profile = await cloud().getProfile();
+    const newKeys = await C.deriveKeys(newPassword, email);
+    if (profile) {
+      if (!profile.recovery_wrapped_vk) throw err('This account has no Recovery Code, so the existing vault can’t be reopened. You can erase it and start over.', 'NO_RECOVERY');
+      let vkRaw;
+      try { vkRaw = await C.open(await C.recoveryKey(C.parseRecoveryCode(recoveryCodeText), email), profile.recovery_wrapped_vk, 'vkr:' + user.id); }
+      catch (e) { throw err(/not valid/.test(e.message) ? e.message : 'That Recovery Code is not correct.', 'BAD_RECOVERY'); }
+      await cloud().updateProfile({ wrapped_vk: await C.seal(newKeys.encKey, vkRaw, 'vk:' + user.id), prev_wrapped_vk: null });
+    }
+    await cloud().updatePassword(newKeys.authKey);
+    VL.device.setPasskeys(email, []);
+    await cloud().signOut();
+    return email;
+  }
+
+  /** Forgot everything: erase the account behind a reset link so the email can be used for a fresh start. */
+  async function eraseAfterReset(tokens) {
+    await cloud().adoptSession(tokens);
+    await cloud().deleteAccount();
+  }
+
+  /* ---------- device passkey (WebAuthn PRF) one-touch unlock ---------- */
+  const passkeyKey = async (prf, email) => C.importAes(await C.hkdf(prf, VL.util.enc.encode(normEmail(email)), 'vaultly/passkey-unlock/v2', 32));
 
   async function addDevicePasskey(label) {
     need();
-    const acc = state.account;
-    const { credentialId, prfSalt } = await VL.passkeys.registerDevicePasskey(acc);
+    const u = state.user;
+    const { credentialId, prfSalt } = await VL.passkeys.registerDevicePasskey({ id: u.id, email: u.email, name: u.email });
     const prf = await VL.passkeys.derivePrf(credentialId, prfSalt);
-    const key = await C.importAes(await C.hkdf(prf, enc.encode(acc.id), 'vaultly/passkey-unlock/v1', 32));
-    const vkRaw = new Uint8Array(await g.crypto.subtle.exportKey('raw', state.vk));
-    const wrapped = await C.seal(key, vkRaw, acc.id + ':vk-pk:' + credentialId);
-    const entry = { id: credentialId, label: label || 'This device', prfSalt, wrapped, created: Date.now() };
-    const next = Object.assign({}, acc, { passkeys: (acc.passkeys || []).concat([entry]) });
-    await ST.putAccount(next);
-    state.account = next;
+    const sealed = await C.sealJSON(await passkeyKey(prf, u.email), { authKey: state.authKey, vk: b64e(await exportVkRaw()) }, 'dpk:' + credentialId);
+    const entry = { id: credentialId, label: label || 'This device', prfSalt, wrapped: sealed, created: Date.now() };
+    VL.device.setPasskeys(u.email, VL.device.getPasskeys(u.email).concat([entry]));
     return entry;
   }
+  function removeDevicePasskey(id) { const e = state.user.email; VL.device.setPasskeys(e, VL.device.getPasskeys(e).filter((p) => p.id !== id)); }
 
-  async function removeDevicePasskey(id) {
+  async function unlockWithPasskey(email) {
+    checkThrottle();
+    email = normEmail(email);
+    const entries = VL.device.getPasskeys(email);
+    if (!entries.length) throw err('No passkey is set up for this account on this device.', 'NO_PASSKEY');
+    const { id, prfOutput } = await VL.passkeys.unlockWithDevicePasskey(entries);
+    const entry = entries.find((p) => p.id === id);
+    if (!entry) throw err('That passkey is not registered for this account.', 'NO_PASSKEY');
+    let payload;
+    try { payload = await C.openJSON(await passkeyKey(prfOutput, email), entry.wrapped, 'dpk:' + id); } catch (e) { throw err('The passkey could not unlock this vault.', 'PASSKEY'); }
+    try {
+      return await signInWithKeys(email, { authKey: payload.authKey }, b64d(payload.vk));
+    } catch (e) {
+      if (e.code === 'BAD_CREDENTIALS') { VL.device.setPasskeys(email, entries.filter((p) => p.id !== id)); throw err('This passkey is out of date because your master password changed. Sign in with your password, then add the passkey again.', 'PASSKEY_STALE'); }
+      throw e;
+    }
+  }
+
+  async function deleteAccount() {
     need();
-    const next = Object.assign({}, state.account, { passkeys: (state.account.passkeys || []).filter((p) => p.id !== id) });
-    await ST.putAccount(next);
-    state.account = next;
+    const email = state.user.email;
+    await cloud().deleteAccount();
+    VL.device.setPasskeys(email, []);
+    VL.device.setEmail('');
+    await lock();
   }
-
-  async function deleteAccount(id) {
-    if (state.account && state.account.id === id) lock();
-    await ST.deleteAccount(id);
-    VL.device.removeSecretKey(id);
-    if (VL.prefs.get('lastAccountId') === id) VL.prefs.set('lastAccountId', null);
-  }
-
-  const getSecretKey = () => (state.account ? VL.device.getSecretKey(state.account.id) : null);
 
   /* ---------- items ---------- */
   function blankItem(type, vaultId) {
@@ -236,32 +344,33 @@
         next.history = [{ password: prev.password, replacedAt: now }].concat(prev.history || []).slice(0, 20);
         next.pwChangedAt = now;
       }
-    } else {
-      next.pwChangedAt = now;
-    }
-    await persistItem(next);
+    } else next.pwChangedAt = now;
+    await persistItems([next]);
     state.items.set(next.id, next);
     return next;
   }
 
-  async function setTrashed(id, on) {
+  async function patchItem(id, patch) {
     const it = state.items.get(id);
-    if (!it) return;
-    const next = Object.assign({}, it, { trashed: on ? Date.now() : null });
-    await persistItem(next);
-    state.items.set(id, next);
-  }
-  async function toggleFavorite(id) {
-    const it = state.items.get(id);
-    const next = Object.assign({}, it, { favorite: !it.favorite });
-    await persistItem(next);
+    if (!it) return null;
+    const next = Object.assign({}, it, patch);
+    await persistItems([next]);
     state.items.set(id, next);
     return next;
   }
-  async function removeItem(id) { need(); state.items.delete(id); await ST.deleteRecord(id); }
+  const setTrashed = (id, on) => patchItem(id, { trashed: on ? Date.now() : null });
+  const toggleFavorite = (id) => patchItem(id, { favorite: !state.items.get(id).favorite });
+
+  async function deleteRecordsRemote(ids) {
+    writeSeq++;
+    try { await cloud().deleteItems(ids); } catch (e) { if (sessionLost(e)) setSync('expired', e.message); throw e; } finally { writeSeq++; }
+    ids.forEach((id) => { state.items.delete(id); state.sig.delete(id); });
+  }
+  async function removeItem(id) { need(); await deleteRecordsRemote([id]); }
   async function emptyTrash() {
     need();
-    for (const it of Array.from(state.items.values())) if (it.trashed) await removeItem(it.id);
+    const ids = Array.from(state.items.values()).filter((it) => it.trashed).map((it) => it.id);
+    if (ids.length) await deleteRecordsRemote(ids);
   }
   async function duplicateItem(id) {
     const it = state.items.get(id);
@@ -270,95 +379,128 @@
     return saveItem(copy);
   }
 
-  /* ---------- vaults (collections) ---------- */
+  /* ---------- vaults (folders) ---------- */
   async function addVault(name) {
-    need();
     const v = { id: uid('v'), name: String(name || '').trim() || 'Untitled vault' };
-    state.meta.vaults.push(v);
-    await persistMeta();
+    await updateMeta((m) => { m.vaults.push(v); });
     return v;
   }
   async function renameVault(id, name) {
-    need();
-    const v = state.meta.vaults.find((x) => x.id === id);
-    if (v && String(name).trim()) { v.name = String(name).trim(); await persistMeta(); }
+    if (!String(name).trim()) return;
+    await updateMeta((m) => { const v = m.vaults.find((x) => x.id === id); if (v) v.name = String(name).trim(); });
   }
   async function deleteVault(id) {
     need();
     if (state.meta.vaults.length < 2) throw new Error('You need at least one vault.');
     const target = state.meta.vaults.find((v) => v.id !== id).id;
-    for (const it of state.items.values()) {
-      if (it.vaultId === id) { await persistItem(Object.assign(it, { vaultId: target })); }
-    }
-    state.meta.vaults = state.meta.vaults.filter((v) => v.id !== id);
-    await persistMeta();
+    const moved = Array.from(state.items.values()).filter((it) => it.vaultId === id).map((it) => Object.assign({}, it, { vaultId: target }));
+    if (moved.length) { await persistItems(moved); moved.forEach((it) => state.items.set(it.id, it)); }
+    await updateMeta((m) => { m.vaults = m.vaults.filter((v) => v.id !== id); });
   }
 
-  /* ---------- backup / import ---------- */
+  /* ---------- backups ---------- */
   async function exportBackup() {
     need();
-    const recs = await ST.listRecords(state.account.id);
+    const [profile, rows] = await Promise.all([cloud().getProfile(), cloud().listItems()]);
     return {
-      format: 'vaultly-backup', version: 1, exportedAt: new Date().toISOString(),
-      account: Object.assign({}, state.account, { passkeys: [] }), // device passkeys are bound to this device
-      records: recs,
+      format: 'vaultly-backup', version: 2, exportedAt: new Date().toISOString(),
+      email: state.user.email, userId: state.user.id, kdf: (profile && profile.kdf) || 'pbkdf2-sha256-v2',
+      wrappedVK: profile.wrapped_vk, recoveryWrappedVK: profile.recovery_wrapped_vk || null,
+      records: rows.map((r) => ({ id: r.id, kind: r.kind, iv: r.iv, ct: r.ct })),
     };
   }
+  const markBackedUp = () => updateMeta((m) => { m.lastBackup = Date.now(); });
 
-  async function importBackup(obj, secretKeyText) {
-    if (!obj || obj.format !== 'vaultly-backup' || !obj.account || !Array.isArray(obj.records)) throw new Error('That file is not a Vaultly backup.');
-    const a = obj.account;
-    if (!a.id || !a.kdf || !a.wrappedVK || !a.email) throw new Error('The backup is missing account information.');
-    if (await ST.getAccount(a.id)) throw new Error('This account is already on this device.');
-    let sk;
-    try { sk = C.parseSecretKey(secretKeyText); } catch (e) { throw new Error('Enter the Secret Key from your Emergency Kit.'); }
-    for (const r of obj.records) if (!r.id || !r.iv || !r.ct || r.accountId !== a.id) throw new Error('The backup contains an invalid record.');
-    await ST.putAccount(Object.assign({}, a, { passkeys: [] }));
-    await ST.putRecords(obj.records);
-    VL.device.setSecretKey(a.id, C.formatSecretKey(sk));
-    return a;
+  /** Decrypt a backup file (new v2 format, or an old local v1 file) into plain items. Nothing is uploaded yet. */
+  async function readBackup(obj, creds) {
+    creds = creds || {};
+    if (!obj || obj.format !== 'vaultly-backup' || !Array.isArray(obj.records)) throw err('That file is not a Vaultly backup.', 'BAD_FILE');
+    let vk;
+    let aadFor;
+    if (obj.version === 2) {
+      if (!obj.email || !obj.userId || !obj.wrappedVK) throw err('The backup is missing account information.', 'BAD_FILE');
+      aadFor = (r) => r.id;
+      try {
+        if (creds.recoveryCode) {
+          if (!obj.recoveryWrappedVK) throw new Error('no recovery');
+          vk = await C.importAes(await C.open(await C.recoveryKey(C.parseRecoveryCode(creds.recoveryCode), obj.email), obj.recoveryWrappedVK, 'vkr:' + obj.userId));
+        } else {
+          const keys = await C.deriveKeys(creds.password || '', obj.email);
+          vk = await C.importAes(await C.open(keys.encKey, obj.wrappedVK, 'vk:' + obj.userId));
+        }
+      } catch (e) { throw err(creds.recoveryCode ? 'That Recovery Code does not match this backup.' : 'That master password does not match this backup. Use the password you had when you downloaded it.', 'BAD_BACKUP_KEY'); }
+    } else if (obj.version === 1 && obj.account) {
+      const a = obj.account;
+      aadFor = (r) => a.id + ':' + r.id;
+      try {
+        const raw = await C.open(await C.importAes(await C.deriveUnlockKey(creds.password || '', C.parseSecretKey(creds.secretKey), b64d(a.kdf.salt), a.kdf.iter)), a.wrappedVK, a.id + ':vk');
+        vk = await C.importAes(raw);
+      } catch (e) { throw err('The master password or Secret Key does not match this old backup.', 'BAD_BACKUP_KEY'); }
+    } else throw err('This backup version is not supported.', 'BAD_FILE');
+
+    const items = [];
+    let vaults = [];
+    let bad = 0;
+    for (const r of obj.records) {
+      try {
+        const o = await C.openJSON(vk, r, aadFor(r));
+        if (r.kind === 'meta') vaults = (o.vaults || []).filter((v) => v && v.id && v.name); else items.push(o);
+      } catch (e) { bad++; }
+    }
+    return { items, vaults, skipped: bad, from: obj.version === 2 ? obj.email : obj.account.email };
+  }
+
+  /** Merge decrypted backup contents into the signed-in vault (newer copy of an item wins). */
+  async function applyImport(data) {
+    need();
+    const have = new Set(state.meta.vaults.map((v) => v.id));
+    const newVaults = data.vaults.filter((v) => !have.has(v.id));
+    if (newVaults.length) await updateMeta((m) => { m.vaults.push(...newVaults); });
+    const valid = new Set(state.meta.vaults.map((v) => v.id));
+    const fallback = state.meta.vaults[0].id;
+    let added = 0, updated = 0, same = 0;
+    const toWrite = [];
+    for (const raw of data.items) {
+      if (!raw || !raw.id || !raw.type) continue;
+      const it = Object.assign(blankItem(raw.type, fallback), raw, { urls: raw.urls && raw.urls.length ? raw.urls : [''] });
+      if (!valid.has(it.vaultId)) it.vaultId = fallback;
+      const cur = state.items.get(it.id);
+      if (!cur) { toWrite.push(it); added++; } else if ((it.updated || 0) > (cur.updated || 0)) { toWrite.push(it); updated++; } else same++;
+    }
+    for (let i = 0; i < toWrite.length; i += 50) {
+      const chunk = toWrite.slice(i, i + 50);
+      await persistItems(chunk);
+      chunk.forEach((it) => state.items.set(it.id, it));
+    }
+    return { added, updated, same };
   }
 
   async function importLogins(list, vaultId) {
     need();
-    let n = 0;
-    for (const p of list) {
-      const item = Object.assign(blankItem(p.type || 'login', vaultId), p);
-      if (!item.urls || !item.urls.length) item.urls = [''];
-      await saveItem(item);
-      n++;
+    const items = list.map((p) => {
+      const it = Object.assign(blankItem(p.type || 'login', vaultId), p);
+      if (!it.urls || !it.urls.length) it.urls = [''];
+      return it;
+    });
+    for (let i = 0; i < items.length; i += 50) {
+      const chunk = items.slice(i, i + 50);
+      await persistItems(chunk);
+      chunk.forEach((it) => state.items.set(it.id, it));
     }
-    return n;
+    return items.length;
   }
 
-  function emergencyKitHtml() {
-    need();
-    const a = state.account;
-    const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-    return '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Vaultly Emergency Kit</title><style>' +
-      'body{font:16px/1.5 system-ui,sans-serif;color:#151a27;max-width:680px;margin:40px auto;padding:0 24px}' +
-      'h1{font-size:28px;margin:0 0 4px}.sub{color:#667085;margin:0 0 28px}' +
-      '.box{border:2px solid #151a27;border-radius:14px;padding:20px 24px;margin:18px 0}' +
-      '.lbl{font-size:12px;letter-spacing:.08em;text-transform:uppercase;color:#667085;margin-bottom:6px}' +
-      '.val{font:600 22px ui-monospace,Menlo,Consolas,monospace;word-break:break-all}.line{border-bottom:2px dashed #98a2b3;height:34px}' +
-      'ol{padding-left:20px;color:#344054}@media print{body{margin:0}}' +
-      '</style></head><body><h1>Vaultly Emergency Kit</h1><p class="sub">Generated ' + esc(new Date().toLocaleDateString()) + '</p>' +
-      '<div class="box"><div class="lbl">Name</div><div class="val">' + esc(a.name) + '</div></div>' +
-      '<div class="box"><div class="lbl">Email</div><div class="val">' + esc(a.email) + '</div></div>' +
-      '<div class="box"><div class="lbl">Secret Key</div><div class="val">' + esc(getSecretKey() || '') + '</div></div>' +
-      '<div class="box"><div class="lbl">Master password (write it here by hand)</div><div class="line"></div></div>' +
-      '<ol><li>Print this page and keep it somewhere safe, away from your computer.</li>' +
-      '<li>Do not store the digital copy next to your encrypted backups.</li>' +
-      '<li>You need your Secret Key and master password to sign in on a new device. Nobody can recover them for you.</li></ol></body></html>';
-  }
+  const markTourDone = () => updateMeta((m) => { m.tourDone = true; });
 
   VL.vault = {
-    isUnlocked, current: () => state.account, items: () => Array.from(state.items.values()),
-    getItem: (id) => state.items.get(id), vaults: () => (state.meta ? state.meta.vaults : []), corrupt: () => state.corrupt,
-    listAccounts, createAccount, unlock, unlockWithPasskey, lock, verifyMasterPassword, changeMasterPassword, updateProfile,
-    addDevicePasskey, removeDevicePasskey, deleteAccount, getSecretKey,
+    isUnlocked, current: () => state.user, items: () => Array.from(state.items.values()),
+    getItem: (id) => state.items.get(id), vaults: () => (state.meta ? state.meta.vaults : []), meta: () => state.meta, corrupt: () => state.corrupt,
+    signUp, resendConfirmation, signIn, lock, verifyMasterPassword, changeMasterPassword,
+    recoveryStatus, regenerateRecoveryCode, confirmRecoveryCode, requestPasswordReset, completePasswordReset, eraseAfterReset,
+    addDevicePasskey, removeDevicePasskey, unlockWithPasskey, devicePasskeys: () => (state.user ? VL.device.getPasskeys(state.user.email) : []), deleteAccount,
     blankItem, saveItem, setTrashed, toggleFavorite, removeItem, emptyTrash, duplicateItem,
-    addVault, renameVault, deleteVault, exportBackup, importBackup, importLogins, emergencyKitHtml,
+    addVault, renameVault, deleteVault, exportBackup, markBackedUp, readBackup, applyImport, importLogins, markTourDone,
+    syncNow, syncStatus: () => Object.assign({}, syncInfo), onSync: (fn) => { syncListeners.add(fn); return () => syncListeners.delete(fn); },
     TRASH_DAYS,
   };
 })(globalThis);

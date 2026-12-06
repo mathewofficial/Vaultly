@@ -64,8 +64,42 @@
     return bytes;
   }
 
+  /* ---------- v2: sign in from any device with just email + master password ----------
+   * The salt comes from the email, so a new device can derive the same keys.
+   * One PBKDF2 run is split into two independent keys:
+   *   authKey → sent to the server as the "password" (the server never learns the master password)
+   *   encKey  → stays in the browser and wraps the vault key                                      */
+  async function emailSalt(email) {
+    return new Uint8Array(await subtle().digest('SHA-256', enc.encode('vaultly:v2:' + String(email).trim().toLowerCase())));
+  }
+  async function deriveKeys(password, email, iterations) {
+    const salt = await emailSalt(email);
+    const master = await pbkdf2Bits(password, salt, iterations || VL.config.kdfIterations);
+    const [authRaw, encRaw] = await Promise.all([hkdf(master, salt, 'vaultly/auth/v2', 32), hkdf(master, salt, 'vaultly/enc/v2', 32)]);
+    return { authKey: VL.util.b64uE(authRaw), encKey: await importAes(encRaw) };
+  }
+
+  /* ---------- Recovery Code (128-bit, shown as R1-XXXXXX-XXXXX-XXXXX-XXXXX-XXXXX) ---------- */
+  function formatRecoveryCode(bytes) {
+    const s = b32encode(bytes);
+    return 'R1-' + [s.slice(0, 6), s.slice(6, 11), s.slice(11, 16), s.slice(16, 21), s.slice(21, 26)].join('-');
+  }
+  function generateRecoveryCode() {
+    const bytes = randomBytes(16);
+    return { bytes, text: formatRecoveryCode(bytes) };
+  }
+  function parseRecoveryCode(text) {
+    const t = String(text || '').trim().toUpperCase().replace(/^R1[-\s]*/, '').replace(/[^A-Z2-7]/g, '');
+    if (t.length !== 26) throw new Error('That Recovery Code is not valid. It looks like R1-XXXXXX-XXXXX-XXXXX-XXXXX-XXXXX.');
+    return b32decode(t);
+  }
+  async function recoveryKey(bytes, email) {
+    return importAes(await hkdf(bytes, await emailSalt(email), 'vaultly/recovery/v2', 32));
+  }
+
   VL.crypto = {
     pbkdf2Bits, hkdf, deriveUnlockKey, importAes, seal, open, sealJSON, openJSON,
-    generateSecretKey, formatSecretKey, parseSecretKey,
+    generateSecretKey, formatSecretKey, parseSecretKey, // Secret Key: only used to open old (v1) local backups
+    emailSalt, deriveKeys, generateRecoveryCode, formatRecoveryCode, parseRecoveryCode, recoveryKey,
   };
 })(globalThis);

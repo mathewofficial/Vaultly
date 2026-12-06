@@ -22,7 +22,13 @@
   let idleTimer = null;
 
   const SORTS = [['updated', 'Recently modified'], ['title', 'Title (A–Z)'], ['created', 'Recently created']];
-  const PAGE_KINDS = ['watchtower', 'generator', 'settings'];
+  const PAGE_KINDS = ['watchtower', 'generator', 'settings', 'help'];
+  let pollTimer = null;
+  let unsubSync = null;
+  let hashHandled = false;
+  const SYNC_POLL_MS = 30000;
+  const fail = (e) => VL.ui.toast(e && e.message ? e.message : 'Something went wrong', { type: 'error', icon: 'alert', duration: 5000 });
+  const safe = (fn) => async (...a) => { try { return await fn(...a); } catch (e) { fail(e); } };
 
   /* ---------------- data helpers ---------------- */
   function hasTotp(it) { return !!it.totp; }
@@ -67,7 +73,7 @@
   /* ---------------- sidebar ---------------- */
   function navBtn(o) {
     const active = state.view.kind === o.kind && (state.view.id || null) === (o.id || null);
-    return h('button', { class: cx('nav__item', active && 'is-active'), type: 'button', 'aria-current': active ? 'page' : null, onClick: () => setView(o.kind, o.id) },
+    return h('button', { class: cx('nav__item', active && 'is-active'), type: 'button', 'aria-current': active ? 'page' : null, 'data-nav': o.kind + (o.id ? ':' + o.id : ''), onClick: () => setView(o.kind, o.id) },
       icon(o.icon, 18), h('span', { class: 'nav__label' }, o.label),
       o.count != null && o.count > 0 ? h('span', { class: cx('nav__count', o.tone && 'is-' + o.tone) }, String(o.count)) : null);
   }
@@ -102,6 +108,8 @@
         navBtn({ kind: 'generator', icon: 'dice', label: 'Generator' }),
         navBtn({ kind: 'trash', icon: 'trash', label: 'Trash', count: V.items().filter((i) => i.trashed).length })),
       h('div', { class: 'side__foot' },
+        syncPill(),
+        navBtn({ kind: 'help', icon: 'info', label: 'Help & tour' }),
         navBtn({ kind: 'settings', icon: 'sliders', label: 'Settings' }),
         h('div', { class: 'me' },
           h('span', { class: 'acct-avatar', style: { background: acc.color } }, VL.util.initials(acc.name)),
@@ -112,15 +120,14 @@
   async function newVault() {
     const name = await VL.ui.promptDialog({ title: 'New vault', label: 'Name', placeholder: 'e.g. Family', confirmText: 'Create' });
     if (name == null || !name.trim()) return;
-    const v = await V.addVault(name);
-    setView('vault', v.id);
+    try { const v = await V.addVault(name); setView('vault', v.id); } catch (e) { fail(e); }
   }
   function vaultMenu(anchor, v) {
     VL.ui.menu(anchor, [
-      { label: 'Rename…', icon: 'pencilLine', onClick: async () => { const n = await VL.ui.promptDialog({ title: 'Rename vault', label: 'Name', value: v.name, confirmText: 'Rename' }); if (n != null && n.trim()) { await V.renameVault(v.id, n); refresh(); } } },
+      { label: 'Rename…', icon: 'pencilLine', onClick: async () => { const n = await VL.ui.promptDialog({ title: 'Rename vault', label: 'Name', value: v.name, confirmText: 'Rename' }); if (n != null && n.trim()) { try { await V.renameVault(v.id, n); refresh(); } catch (e) { fail(e); } } } },
       V.vaults().length > 1 ? { label: 'Delete vault', icon: 'trash', danger: true, onClick: async () => {
         if (await VL.ui.confirmDialog({ title: 'Delete “' + v.name + '”?', message: 'Items in this vault will be moved to another vault. Nothing is erased.', confirmText: 'Delete vault', danger: true })) {
-          await V.deleteVault(v.id);
+          try { await V.deleteVault(v.id); } catch (e) { fail(e); return; }
           if (state.view.kind === 'vault' && state.view.id === v.id) setView('all');
           refresh();
         }
@@ -222,7 +229,8 @@
       listBody: h('div', { class: 'list__body', role: 'listbox', 'aria-label': 'Items' }),
       detail: h('section', { class: 'detailpane', 'aria-live': 'polite' }),
       page: h('section', { class: 'page' }),
-      newBtn: h('button', { class: 'btn btn--primary', type: 'button', onClick: (e) => newMenu(e.currentTarget) }, icon('plus', 16), h('span', { class: 'btn__text' }, 'New item')),
+      nudge: h('div', { class: 'nudge-host' }),
+      newBtn: h('button', { class: 'btn btn--primary', type: 'button', 'data-tour': 'new', onClick: (e) => newMenu(e.currentTarget) }, icon('plus', 16), h('span', { class: 'btn__text' }, 'New item')),
       listActions: h('span', { class: 'list__actions' }),
     };
     ui.listBody.addEventListener('keydown', (e) => {
@@ -242,7 +250,7 @@
       h('div', { class: 'search' }, icon('search', 16), search, h('kbd', { class: 'search__kbd' }, '/')),
       ui.listBody);
     ui.list = list;
-    ui.shell = h('div', { class: 'app', id: 'shell' }, ui.sidebar, h('div', { class: 'scrim', onClick: () => { state.navOpen = false; applyLayout(); } }), list, ui.detail, ui.page);
+    ui.shell = h('div', { class: 'app', id: 'shell' }, ui.sidebar, h('div', { class: 'scrim', onClick: () => { state.navOpen = false; applyLayout(); } }), list, ui.detail, ui.page, ui.nudge);
     root().replaceChildren(ui.shell);
   }
 
@@ -258,6 +266,7 @@
     if (!V.isUnlocked() || !ui) return;
     const isPage = PAGE_KINDS.includes(state.view.kind);
     renderSidebar();
+    renderNudge();
     applyLayout();
     if (isPage) {
       ui.page.replaceChildren(
@@ -266,7 +275,7 @@
     } else {
       ui.title.textContent = viewTitle();
       VL.ui.fill(ui.listActions, state.view.kind === 'trash' && V.items().some((i) => i.trashed)
-        ? h('button', { class: 'btn btn--sm btn--danger-ghost', type: 'button', onClick: async () => { if (await VL.ui.confirmDialog({ title: 'Empty trash?', message: 'All items in the trash will be permanently deleted.', confirmText: 'Empty trash', danger: true })) { await V.emptyTrash(); state.selectedId = null; refresh(); } } }, 'Empty')
+        ? h('button', { class: 'btn btn--sm btn--danger-ghost', type: 'button', onClick: async () => { if (await VL.ui.confirmDialog({ title: 'Empty trash?', message: 'All items in the trash will be permanently deleted.', confirmText: 'Empty trash', danger: true })) { try { await V.emptyTrash(); state.selectedId = null; refresh(); } catch (e) { fail(e); } } } }, 'Empty')
         : null);
       ui.newBtn.hidden = state.view.kind === 'trash';
       renderListBody();
@@ -321,42 +330,109 @@
     if (isNew) state.pane = 'list';
     refresh();
   }
-  async function toggleFav(id) { await V.toggleFavorite(id); refresh(); }
-  async function duplicate(id) { const c = await V.duplicateItem(id); state.selectedId = c.id; VL.ui.toast('Item duplicated', { icon: 'check' }); refresh(); }
-  async function move(id, vaultId) { const it = V.getItem(id); await V.saveItem(Object.assign({}, it, { vaultId })); VL.ui.toast('Moved to ' + V.vaults().find((v) => v.id === vaultId).name, { icon: 'folder' }); refresh(); }
-  async function trash(id) {
+  const toggleFav = safe(async function (id) { await V.toggleFavorite(id); refresh(); });
+  const duplicate = safe(async function (id) { const c = await V.duplicateItem(id); state.selectedId = c.id; VL.ui.toast('Item duplicated', { icon: 'check' }); refresh(); });
+  const move = safe(async function (id, vaultId) { const it = V.getItem(id); await V.saveItem(Object.assign({}, it, { vaultId })); VL.ui.toast('Moved to ' + V.vaults().find((v) => v.id === vaultId).name, { icon: 'folder' }); refresh(); });
+  const trash = safe(async function (id) {
     await V.setTrashed(id, true);
     state.selectedId = null; state.pane = 'list';
     VL.ui.toast('Moved to Trash', { icon: 'trash' });
     const first = visibleItems()[0];
     if (first && !(g.matchMedia && g.matchMedia('(max-width: 900px)').matches)) state.selectedId = first.id;
     refresh();
-  }
-  async function restore(id) { await V.setTrashed(id, false); state.selectedId = null; VL.ui.toast('Item restored', { icon: 'undo' }); refresh(); }
-  async function purge(id) {
+  });
+  const restore = safe(async function (id) { await V.setTrashed(id, false); state.selectedId = null; VL.ui.toast('Item restored', { icon: 'undo' }); refresh(); });
+  const purge = safe(async function (id) {
     if (!(await VL.ui.confirmDialog({ title: 'Delete forever?', message: 'This item will be permanently deleted. This can’t be undone.', confirmText: 'Delete forever', danger: true }))) return;
     await V.removeItem(id); state.selectedId = null; state.pane = 'list'; refresh();
-  }
+  });
   function back() { state.pane = 'list'; applyLayout(); }
+
+  /* ---------------- sync, status and reminders ---------------- */
+  const SYNC_LABEL = { ok: 'Synced', offline: 'Offline', expired: 'Signed out', error: 'Sync problem' };
+  function syncPill() {
+    const st = V.syncStatus();
+    return h('button', { class: cx('syncpill', 'is-' + st.state), type: 'button', 'data-testid': 'syncpill', title: 'Click to sync now', onClick: safe(async () => {
+      const r = await V.syncNow();
+      if (r.changed) softRefresh();
+    }) }, h('span', { class: 'syncpill__dot', 'aria-hidden': 'true' }), h('span', { class: 'syncpill__text' }, SYNC_LABEL[st.state] || 'Synced'));
+  }
+  function updatePill() {
+    const el = doc.querySelector('.syncpill');
+    if (!el) return;
+    const st = V.syncStatus();
+    el.className = cx('syncpill', 'is-' + st.state);
+    el.querySelector('.syncpill__text').textContent = SYNC_LABEL[st.state] || 'Synced';
+    renderNudge();
+  }
+
+  function nudge(kind, text, actions) {
+    return h('div', { class: cx('nudge', 'nudge--' + kind), role: 'status', 'data-testid': 'nudge-' + kind },
+      icon(kind === 'offline' ? 'alert' : 'shieldAlert', 18), h('span', { class: 'nudge__text' }, text), h('span', { class: 'nudge__actions' }, actions));
+  }
+  function renderNudge() {
+    if (!ui || !ui.nudge) return;
+    const rec = V.recoveryStatus();
+    const sync = V.syncStatus();
+    const B = VL.views.backup;
+    let n = null;
+    if (sync.state === 'offline') n = nudge('offline', 'You’re offline. Changes can’t be saved until you reconnect.', [h('button', { class: 'btn btn--sm', type: 'button', onClick: safe(async () => { const r = await V.syncNow(); if (r.changed) softRefresh(); }) }, 'Retry')]);
+    else if (sync.state === 'error') n = nudge('offline', 'Sync problem: ' + (sync.message || 'unknown error'), [h('button', { class: 'btn btn--sm', type: 'button', onClick: safe(async () => { await V.syncNow(); }) }, 'Retry')]);
+    else if (rec.hasCode && !rec.confirmed) n = nudge('recovery', 'You haven’t saved a Recovery Code. If you forget your master password, your data can’t be recovered.', [h('button', { class: 'btn btn--sm btn--primary', type: 'button', onClick: () => VL.views.settings.newRecoveryCode(app) }, 'Save one now')]);
+    else if (B.isStale() && Date.now() > (VL.prefs.get('backupNudgeUntil') || 0) && V.items().length) {
+      n = nudge('backup', B.lastBackup() ? 'Your last backup is over ' + B.STALE_DAYS + ' days old.' : 'You haven’t downloaded a backup yet. A copy of your data on your own device is the best safety net.', [
+        h('button', { class: 'btn btn--sm btn--primary', type: 'button', onClick: () => B.download(app) }, icon('download', 14), 'Download backup'),
+        h('button', { class: 'btn btn--sm', type: 'button', onClick: () => { VL.prefs.set('backupNudgeUntil', Date.now() + 7 * 86400000); renderNudge(); } }, 'Later')]);
+    }
+    VL.ui.fill(ui.nudge, n);
+  }
+
+  /** Re-render after a background sync, without clobbering an open editor or settings page. */
+  function softRefresh() {
+    if (!V.isUnlocked() || !ui) return;
+    renderSidebar(); renderNudge();
+    if (PAGE_KINDS.includes(state.view.kind)) return;
+    if (state.selectedId && !V.getItem(state.selectedId) && !state.editing) state.selectedId = null;
+    renderListBody();
+    if (!state.editing) renderDetail();
+  }
+
+  async function poll() {
+    if (!V.isUnlocked() || doc.hidden) return;
+    const r = await V.syncNow();
+    if (r.changed) softRefresh();
+  }
+  function startSync() {
+    stopSync();
+    unsubSync = V.onSync((st) => { if (st.state === 'expired') { lockWith('Your session expired. Sign in again.'); } else updatePill(); });
+    pollTimer = setInterval(poll, SYNC_POLL_MS);
+  }
+  function stopSync() {
+    clearInterval(pollTimer); pollTimer = null;
+    if (unsubSync) { unsubSync(); unsubSync = null; }
+  }
 
   /* ---------------- session ---------------- */
   function resetIdle() {
     clearTimeout(idleTimer);
     const min = VL.prefs.get('autolockMin');
-    if (V.isUnlocked() && min > 0) idleTimer = setTimeout(() => { if (V.isUnlocked()) { lock(); VL.ui.toast('Locked after inactivity', { icon: 'lock' }); } }, min * 60000);
+    if (V.isUnlocked() && min > 0) idleTimer = setTimeout(() => { if (V.isUnlocked()) lockWith('Locked after inactivity.'); }, min * 60000);
   }
-  function lock() {
+  function lock() { lockWith(null); }
+  function lockWith(notice) {
     VL.ui.closeMenu();
-    doc.querySelectorAll('.modal-backdrop').forEach((n) => n.remove());
+    doc.querySelectorAll('.modal-backdrop, .tour').forEach((n) => n.remove());
     clearTimeout(idleTimer);
-    const last = V.current() && V.current().id;
+    stopSync();
+    const email = V.current() && V.current().email;
     V.lock();
     VL.live.stop();
     ui = null;
     Object.assign(state, { editing: null, selectedId: null, q: '', breaches: null, view: { kind: 'all', id: null }, pane: 'list', navOpen: false });
-    boot(last);
+    boot({ email, notice });
   }
-  function onUnlocked() {
+  function onUnlocked(opts) {
+    opts = opts || {};
     VL.live.start();
     buildLayout();
     state.view = { kind: 'all', id: null };
@@ -365,20 +441,50 @@
     state.pane = 'list';
     refresh();
     resetIdle();
+    startSync();
     if (V.corrupt()) VL.ui.toast(V.corrupt() + ' item(s) could not be decrypted and were skipped.', { type: 'error', icon: 'alert', duration: 6000 });
-    if (!VL.storage.persistent) VL.ui.toast('Browser storage is unavailable — this session is not being saved.', { type: 'error', icon: 'alert', duration: 7000 });
+    const m = V.meta();
+    if (opts.tour || (m && !m.tourDone)) setTimeout(() => { if (V.isUnlocked() && VL.tour) VL.tour.start(app); }, 500);
+  }
+  function afterSignIn(result) {
+    if (result && result.firstTime) root().replaceChildren(VL.views.auth.recovery(app, result.recoveryCode, V.current().email));
+    else onUnlocked();
   }
 
-  async function boot(selectId) {
-    ui = null;
-    await VL.storage.init();
-    const accounts = await V.listAccounts();
-    const r = root();
-    r.replaceChildren(accounts.length ? VL.views.auth.signIn(app, accounts, selectId || VL.prefs.get('lastAccountId')) : VL.views.auth.create(app, false));
+  /** Read (and clear) the tokens/errors Supabase puts in the URL after email links. */
+  function takeHash() {
+    if (hashHandled) return null;
+    hashHandled = true;
+    const raw = (g.location.hash || '').replace(/^#/, '');
+    if (!raw || raw.indexOf('=') < 0) return null;
+    const p = new URLSearchParams(raw);
+    if (!p.get('type') && !p.get('error') && !p.get('access_token')) return null;
+    try { g.history.replaceState(null, '', g.location.pathname + g.location.search); } catch (e) { /* ignore */ }
+    return { type: p.get('type'), access_token: p.get('access_token'), refresh_token: p.get('refresh_token'), expires_in: p.get('expires_in'), error: p.get('error_code') || p.get('error'), error_description: p.get('error_description') };
   }
-  const showCreate = async () => root().replaceChildren(VL.views.auth.create(app, true));
-  const showRestore = async () => root().replaceChildren(VL.views.auth.restore(app, (await V.listAccounts()).length > 0));
-  const showKit = (sk) => root().replaceChildren(VL.views.auth.kit(app, sk));
+
+  async function boot(opts) {
+    opts = typeof opts === 'string' ? { email: opts } : opts || {};
+    ui = null;
+    const r = root();
+    if (!VL.cloud.configured()) { r.replaceChildren(VL.views.auth.fatal('Vaultly isn’t connected to a backend yet. Put your Supabase project URL and publishable key in js/config.js (see the README).')); return; }
+    const hash = takeHash();
+    if (hash && hash.error) {
+      VL.ui.toast(hash.error_description ? hash.error_description.replace(/\+/g, ' ') : 'That link is invalid or has expired.', { type: 'error', icon: 'alert', duration: 7000 });
+      r.replaceChildren(VL.views.auth.forgot(app, opts.email));
+      return;
+    }
+    if (hash && hash.type === 'recovery' && hash.access_token) { r.replaceChildren(VL.views.auth.reset(app, hash)); return; }
+    if (hash && hash.type === 'signup') opts.notice = 'Email confirmed. Sign in to finish setting up.';
+    if (hash && hash.type === 'email_change') opts.notice = 'Email updated.';
+    r.replaceChildren(VL.views.auth.signIn(app, opts));
+  }
+  const showSignUp = (email) => root().replaceChildren(VL.views.auth.signUp(app, email));
+  const showForgot = (email) => root().replaceChildren(VL.views.auth.forgot(app, email));
+  const showConfirm = (email) => root().replaceChildren(VL.views.auth.confirmEmail(app, email));
+  const noteExisting = () => VL.ui.toast('That email already has an account. Use “Back to sign in”.', { icon: 'info', duration: 5000 });
+  const go = (kind, id) => setView(kind, id);
+  const setNav = (open) => { state.navOpen = !!open; applyLayout(); };
 
   /* ---------------- global events ---------------- */
   doc.addEventListener('keydown', (e) => {
@@ -390,12 +496,15 @@
     if (!typing && !e.ctrlKey && !e.metaKey && !e.altKey && e.key === '/' && ui && !PAGE_KINDS.includes(state.view.kind)) { e.preventDefault(); ui.search.focus(); ui.search.select(); }
   });
   ['pointerdown', 'touchstart', 'scroll'].forEach((ev) => doc.addEventListener(ev, () => { if (V.isUnlocked()) resetIdle(); }, { passive: true, capture: true }));
-  doc.addEventListener('visibilitychange', () => { if (doc.hidden && V.isUnlocked() && VL.prefs.get('lockOnHide')) lock(); });
+  doc.addEventListener('visibilitychange', () => {
+    if (doc.hidden && V.isUnlocked() && VL.prefs.get('lockOnHide')) lock();
+    else if (!doc.hidden && V.isUnlocked()) poll();
+  });
+  g.addEventListener('online', () => { if (V.isUnlocked()) poll(); });
 
-  const app = { state, refresh, openItem, edit, newItem, afterSave, cancelEdit, toggleFav, duplicate, move, trash, restore, purge, back, lock, boot, onUnlocked, showCreate, showRestore, showKit, resetIdle };
+  const app = { state, refresh, openItem, edit, newItem, afterSave, cancelEdit, toggleFav, duplicate, move, trash, restore, purge, back, lock, boot, onUnlocked, afterSignIn, showSignUp, showForgot, showConfirm, noteExisting, go, setNav, resetIdle };
   VL.app = app;
 
-  if (g.navigator && navigator.storage && navigator.storage.persist) { try { navigator.storage.persist(); } catch (e) { /* ignore */ } }
   function start() { boot().catch((e) => { root().textContent = 'Vaultly failed to start: ' + e.message; console.error(e); }); }
   if (doc.readyState === 'loading') doc.addEventListener('DOMContentLoaded', start); else start();
 })(globalThis);
