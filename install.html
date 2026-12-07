@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en" data-theme="auto" data-accent="blue">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Install the Vaultly extension</title>
+  <meta name="description" content="Add Vaultly passkeys, password autofill and authenticator codes to Chrome, Edge or Brave.">
+  <meta name="color-scheme" content="light dark">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="css/base.css">
+  <link rel="stylesheet" href="css/install.css">
+  <script src="js/theme.js"></script>
+</head>
+<body class="inst">
+  <header class="inst__top">
+    <a class="inst__brand" href="./" aria-label="Back to Vaultly"><img src="assets/favicon.svg" alt="" width="28" height="28"> Vaultly</a>
+    <a class="inst__link" href="./">Open the app</a>
+  </header>
+
+  <main class="inst__main">
+    <section class="inst__hero">
+      <h1>Vaultly for your browser</h1>
+      <p>Use your passkeys, passwords and authenticator codes on any website. Works in Chrome, Edge and Brave.</p>
+      <div class="inst__cta">
+        <a class="btn btn--primary btn--lg" id="dl" href="downloads/vaultly-extension.zip" download>Download the extension (.zip)</a>
+        <span class="inst__meta" id="meta">Version 1.0.0 · free</span>
+      </div>
+      <p class="inst__note">Not on the Chrome Web Store yet, so you install it yourself in about a minute. The steps are below.</p>
+    </section>
+
+    <section class="inst__card" aria-labelledby="steps-h">
+      <h2 id="steps-h">Install in 5 steps</h2>
+      <div class="inst__tabs" role="tablist" aria-label="Browser">
+        <button class="inst__tab is-on" role="tab" aria-selected="true" data-addr="chrome://extensions" type="button">Chrome</button>
+        <button class="inst__tab" role="tab" aria-selected="false" data-addr="edge://extensions" type="button">Edge</button>
+        <button class="inst__tab" role="tab" aria-selected="false" data-addr="brave://extensions" type="button">Brave</button>
+      </div>
+      <ol class="inst__steps">
+        <li><div><b>Download and unzip.</b> Click the button above, then unzip the file into a folder you'll keep, like <code>Documents/vaultly-extension</code>. Your browser loads the extension from that folder every time, so don't delete or move it.</div></li>
+        <li>
+          <div><b>Open your browser's extensions page.</b> Copy this address and paste it into a new tab (browsers don't let websites open it for you):
+            <div class="inst__addr"><code id="addr">chrome://extensions</code><button class="btn btn--sm" id="copy" type="button">Copy</button></div>
+          </div>
+        </li>
+        <li><div><b>Turn on Developer mode.</b> It's a switch in the top-right corner of that page (in Edge it's on the left side).</div></li>
+        <li><div><b>Click “Load unpacked”</b> and choose the unzipped folder, the one that contains <code>manifest.json</code>.</div></li>
+        <li><div><b>Pin it and sign in.</b> Click the puzzle-piece icon in the toolbar, pin Vaultly, open it, and sign in with your Vaultly email and master password.</div></li>
+      </ol>
+      <p class="inst__hint">Don't have an account yet? <a href="./">Create one in the Vaultly app first</a>. The extension can't create accounts, because you must save your Recovery Code there.</p>
+    </section>
+
+    <section class="inst__grid">
+      <article class="inst__card">
+        <h3>Passkeys</h3>
+        <p>When a site offers to create or use a passkey, a Vaultly window asks first. Passkeys are saved in your encrypted vault and sync to every device where you use Vaultly.</p>
+      </article>
+      <article class="inst__card">
+        <h3>Passwords</h3>
+        <p>Click a login field and pick an account from the menu. Nothing fills until you click, and only on the site it was saved for.</p>
+      </article>
+      <article class="inst__card">
+        <h3>Authenticator codes</h3>
+        <p>On a code field choose “Fill one-time code”, or copy the current code from the toolbar popup.</p>
+      </article>
+    </section>
+
+    <section class="inst__card">
+      <h2>Good to know</h2>
+      <ul class="inst__list">
+        <li><b>Your vault stays encrypted.</b> It's only unlocked inside the extension, in memory, and locks after 15 idle minutes (you can change that), when you close the browser, or when your screen locks.</li>
+        <li><b>Chrome may show a warning</b> about developer-mode extensions when it starts. That's normal for extensions installed this way. You can dismiss it.</li>
+        <li><b>Updating:</b> download the new zip, replace the contents of your folder, then press the refresh icon on the extension's card.</li>
+        <li><b>Limits:</b> the browser's own passkey suggestion dropdown and sign-in forms embedded from other sites aren't handled by Vaultly. Those go to the browser as usual. Sites that require hardware-bound passkeys won't accept Vaultly's synced passkeys.</li>
+        <li><b>Safari and Firefox</b> aren't supported yet.</li>
+      </ul>
+    </section>
+  </main>
+
+  <footer class="inst__foot">Vaultly · <a href="./">Open the app</a></footer>
+  <script src="js/install.js"></script>
+</body>
+</html>

@@ -323,6 +323,8 @@ const fresh = (o) => { const m = createMockBackend(Object.assign({ key: KEY }, o
   const { execFileSync } = require('child_process');
   let libOk = true; try { execFileSync(process.execPath, [path.join(__dirname, '..', 'extension', 'build.js'), '--check'], { stdio: 'pipe' }); } catch (e) { libOk = false; }
   ok('extension/lib matches the shared web-app code (run: node extension/build.js)', libOk);
+  let zipOk = true; try { execFileSync(process.execPath, [path.join(__dirname, '..', 'extension', 'pack.js'), '--check'], { stdio: 'pipe' }); } catch (e) { zipOk = false; }
+  ok('downloads/vaultly-extension.zip matches the extension folder (run: node extension/pack.js)', zipOk);
 
   /* ========== CSV ========== */
   const rows = VL.csv.parse('Title,URL,Username,Password,Notes\r\n"Quote ""Inc""",https://a.com,bob,"p,w",line\r\nB,b.com,x,y,');
