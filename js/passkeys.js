@@ -21,9 +21,9 @@
     return s.replace(/^www\./, '').replace(/\/.*$/, '').replace(/:\d+$/, '');
   }
 
-  async function createStoredPasskey({ rpId, rpName, username, displayName }) {
+  async function createStoredPasskey({ rpId, rpName, username, displayName, userHandle }) {
     const id = normalizeRpId(rpId);
-    if (!id || !/^[a-z0-9.-]+$/.test(id) || !id.includes('.')) throw new Error('Enter a valid website domain, e.g. example.com');
+    if (!id || !/^[a-z0-9.-]+$/.test(id) || (!id.includes('.') && id !== 'localhost')) throw new Error('Enter a valid website domain, e.g. example.com');
     const kp = await subtle().generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
     return {
       rpId: id,
@@ -31,7 +31,7 @@
       username: username || '',
       displayName: displayName || username || '',
       credentialId: b64uE(randomBytes(32)),
-      userHandle: b64uE(randomBytes(16)),
+      userHandle: userHandle || b64uE(randomBytes(16)),
       publicKeyJwk: await subtle().exportKey('jwk', kp.publicKey),
       privateKeyJwk: await subtle().exportKey('jwk', kp.privateKey),
       alg: -7,
@@ -93,6 +93,34 @@
         signature: b64uE(rawToDer(raw)),
         userHandle: pk.userHandle,
       },
+    };
+  }
+
+  /* ---- registration (navigator.credentials.create) response, attestation format "none" ---- */
+  function cborHead(major, n) {
+    if (n < 24) return [(major << 5) | n];
+    if (n < 256) return [(major << 5) | 24, n];
+    if (n < 65536) return [(major << 5) | 25, n >> 8, n & 255];
+    throw new Error('cbor: too long');
+  }
+  const cborInt = (n) => (n >= 0 ? cborHead(0, n) : cborHead(1, -1 - n));
+  const cborBytes = (b) => concat(cborHead(2, b.length), b);
+  const cborText = (t) => { const e = enc.encode(t); return concat(cborHead(3, e.length), e); };
+
+  async function createRegistration(pk, challenge, origin) {
+    const rpIdHash = await sha256(enc.encode(pk.rpId));
+    const credId = b64uD(pk.credentialId);
+    const cose = concat(cborHead(5, 5), cborInt(1), cborInt(2), cborInt(3), cborInt(-7), cborInt(-1), cborInt(1),
+      cborInt(-2), cborBytes(b64uD(pk.publicKeyJwk.x)), cborInt(-3), cborBytes(b64uD(pk.publicKeyJwk.y)));
+    const flags = 0x01 | 0x04 | 0x08 | 0x10 | 0x40; // UP | UV | BE | BS | AT
+    const authData = concat(rpIdHash, [flags], [0, 0, 0, 0], new Uint8Array(16), [credId.length >> 8, credId.length & 255], credId, cose);
+    const attestationObject = concat(cborHead(5, 3), cborText('fmt'), cborText('none'), cborText('attStmt'), cborHead(5, 0), cborText('authData'), cborBytes(authData));
+    const clientDataJSON = enc.encode(JSON.stringify({ type: 'webauthn.create', challenge: b64uE(challenge), origin, crossOrigin: false }));
+    const pub = await subtle().importKey('jwk', pk.publicKeyJwk, { name: 'ECDSA', namedCurve: 'P-256' }, true, ['verify']);
+    const spki = new Uint8Array(await subtle().exportKey('spki', pub));
+    return {
+      id: pk.credentialId, rawId: pk.credentialId, type: 'public-key',
+      response: { clientDataJSON: b64uE(clientDataJSON), attestationObject: b64uE(attestationObject), authenticatorData: b64uE(authData), publicKey: b64uE(spki), publicKeyAlgorithm: -7, transports: ['internal', 'hybrid'] },
     };
   }
 
@@ -192,7 +220,7 @@
   }
 
   VL.passkeys = {
-    normalizeRpId, createStoredPasskey, signAssertion, verifyAssertion, fingerprint, rawToDer, derToRaw,
+    normalizeRpId, createStoredPasskey, signAssertion, createRegistration, verifyAssertion, fingerprint, rawToDer, derToRaw,
     deviceSupport, registerDevicePasskey, derivePrf, unlockWithDevicePasskey,
   };
 })(globalThis);

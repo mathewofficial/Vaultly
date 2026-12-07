@@ -10,6 +10,7 @@ globalThis.localStorage = { getItem: (k) => (k in store ? store[k] : null), setI
 for (const f of ['config', 'util', 'crypto', 'totp', 'generator', 'strength', 'passkeys', 'cloud', 'vault', 'watchtower', 'csv']) {
   vm.runInThisContext(fs.readFileSync(JS + f + '.js', 'utf8'), { filename: f + '.js' });
 }
+vm.runInThisContext(fs.readFileSync(path.join(__dirname, '..', 'extension', 'js', 'match.js'), 'utf8'), { filename: 'match.js' });
 const VL = globalThis.VL;
 VL.config.kdfIterations = 1000; // fast for tests
 const BASE = VL.config.supabase.url;
@@ -255,11 +256,73 @@ const fresh = (o) => { const m = createMockBackend(Object.assign({ key: KEY }, o
   ok('sign in works after confirming', (await VL.vault.signIn('carol@example.com', 'carols long password')).firstTime);
   await VL.vault.lock();
 
+  /* ========== extension support: registration response, session snapshot, no-create sign-in ========== */
+  {
+    const { b64uD, b64uE } = VL.util;
+    const rpk = await VL.passkeys.createStoredPasskey({ rpId: 'localhost', username: 'u', userHandle: b64uE(new Uint8Array([9, 8, 7])) });
+    ok('localhost allowed + RP-supplied userHandle kept', rpk.rpId === 'localhost' && rpk.userHandle === b64uE(new Uint8Array([9, 8, 7])));
+    const ch = crypto.getRandomValues(new Uint8Array(32));
+    const reg = await VL.passkeys.createRegistration(rpk, ch, 'https://localhost');
+    // minimal CBOR reader
+    const rd = (b) => { let p = 0; const val = () => { const ib = b[p++]; const mt = ib >> 5; let n = ib & 31; if (n === 24) n = b[p++]; else if (n === 25) { n = (b[p] << 8) | b[p + 1]; p += 2; }
+      if (mt === 0) return n; if (mt === 1) return -1 - n; if (mt === 2) { const r = b.slice(p, p + n); p += n; return r; }
+      if (mt === 3) { const r = Buffer.from(b.slice(p, p + n)).toString(); p += n; return r; }
+      if (mt === 5) { const m = new Map(); for (let i = 0; i < n; i++) { const k = val(); m.set(k, val()); } return m; } throw new Error('cbor'); }; return { val, pos: () => p }; };
+    const att = rd(b64uD(reg.response.attestationObject)).val();
+    const ad = att.get('authData');
+    ok('attestation: fmt none + authData flags (UP,UV,AT)', att.get('fmt') === 'none' && (ad[32] & 0x45) === 0x45);
+    const credLen = (ad[53] << 8) | ad[54];
+    ok('attestation: credential id embedded', Buffer.from(ad.slice(55, 55 + credLen)).toString('base64url') === rpk.credentialId);
+    const cose = rd(ad.slice(55 + credLen)).val();
+    ok('attestation: COSE key is ES256 with the right point', cose.get(3) === -7 && Buffer.from(cose.get(-2)).toString('base64url') === rpk.publicKeyJwk.x && Buffer.from(cose.get(-3)).toString('base64url') === rpk.publicKeyJwk.y);
+    ok('registration clientData', JSON.parse(Buffer.from(b64uD(reg.response.clientDataJSON)).toString()).type === 'webauthn.create');
+    const asr = await VL.passkeys.signAssertion(rpk, ch, 'https://localhost');
+    ok('assertion for the registered key verifies', (await VL.passkeys.verifyAssertion(rpk.publicKeyJwk, asr, { challenge: ch, origin: 'https://localhost', rpId: 'localhost' })).ok);
+
+    mock = fresh();
+    await VL.vault.signUp('eve@example.com', 'eves long password!');
+    const ne = await rejects(VL.vault.signIn('eve@example.com', 'eves long password!', { noCreate: true }));
+    ok('extension sign-in refuses to create a vault (user would never see the Recovery Code)', ne && ne.code === 'NO_VAULT' && mock.state.profiles.size === 0 && !VL.cloud.isSignedIn());
+    await VL.vault.signIn('eve@example.com', 'eves long password!');
+    const it = VL.vault.blankItem('login'); it.title = 'Site'; it.password = 'pw-123';
+    await VL.vault.saveItem(it);
+    const snap = JSON.parse(JSON.stringify(await VL.vault.exportSession()));
+    await VL.vault.lock();
+    ok('locked after lock()', !VL.vault.isUnlocked());
+    await VL.vault.restoreSession(snap);
+    ok('session snapshot restores an unlocked vault with items', VL.vault.isUnlocked() && VL.vault.getItem(it.id).password === 'pw-123');
+    const ne2 = await rejects(VL.vault.signIn('eve@example.com', 'eves long password!', { noCreate: true }));
+    ok('noCreate sign-in still works when a vault exists', !ne2 && VL.vault.isUnlocked());
+    await VL.vault.lock();
+    ok('restoring a bad snapshot fails cleanly', !!(await rejects(VL.vault.restoreSession({ cloud: { access: 'x', refresh: 'y', expiresAt: 0, user: { id: 'u', email: 'a@b.co' } }, vk: VL.util.b64e(new Uint8Array(32)), profile: {} }))) && !VL.vault.isUnlocked());
+  }
+
   // ---- throttling after repeated failures
   mock = fresh();
   await VL.vault.signUp('dan@example.com', 'dans long password!');
   for (let i = 0; i < 4; i++) await rejects(VL.vault.signIn('dan@example.com', 'wrong wrong wrong ' + i));
   ok('repeated failures are throttled client-side', (await rejects(VL.vault.signIn('dan@example.com', 'dans long password!'))).code === 'THROTTLED');
+
+  /* ========== extension: site matching + RP ID rules ========== */
+  {
+    const M = VL.match;
+    ok('baseDomain', M.baseDomain('login.accounts.example.com') === 'example.com' && M.baseDomain('www.bbc.co.uk') === 'bbc.co.uk' && M.baseDomain('localhost') === 'localhost');
+    const it = { urls: ['https://example.com/login', 'github.com'] };
+    ok('item matches subdomain over https', M.itemMatches(it, 'https://accounts.example.com/signin'));
+    ok('item matches bare-domain entry', M.itemMatches(it, 'https://gist.github.com/'));
+    ok('lookalike domains do not match', !M.itemMatches(it, 'https://example.com.evil.net/') && !M.itemMatches(it, 'https://notexample.com/') && !M.itemMatches(it, 'https://example.org/'));
+    ok('https item never fills an http page', !M.itemMatches({ urls: ['https://example.com'] }, 'http://example.com/'));
+    ok('no autofill on other schemes', !M.itemMatches(it, 'file:///etc/x') && !M.itemMatches(it, 'ftp://example.com/'));
+    ok('local dev over http is allowed', M.itemMatches({ urls: ['http://localhost:3000'] }, 'http://localhost:3000/'));
+    ok('rpId: own host and parent domain', M.validRpId('login.example.com', 'https://login.example.com') && M.validRpId('example.com', 'https://login.example.com'));
+    ok('rpId: other sites are refused', !M.validRpId('example.com', 'https://evil.com') && !M.validRpId('evil.example.com', 'https://example.com') && !M.validRpId('login.example.com.evil.com', 'https://login.example.com'));
+    ok('rpId: public suffixes are refused', !M.validRpId('com', 'https://example.com') && !M.validRpId('co.uk', 'https://bbc.co.uk') && M.validRpId('bbc.co.uk', 'https://www.bbc.co.uk'));
+    ok('rpId: insecure origins are refused', !M.validRpId('example.com', 'http://example.com') && M.validRpId('localhost', 'http://localhost:8080'));
+    ok('rpId: malformed values refused', !M.validRpId('', 'https://a.com') && !M.validRpId('.a.com', 'https://a.com') && !M.validRpId('a..com', 'https://a.com') && !M.validRpId(null, 'https://a.com'));
+  }
+  const { execFileSync } = require('child_process');
+  let libOk = true; try { execFileSync(process.execPath, [path.join(__dirname, '..', 'extension', 'build.js'), '--check'], { stdio: 'pipe' }); } catch (e) { libOk = false; }
+  ok('extension/lib matches the shared web-app code (run: node extension/build.js)', libOk);
 
   /* ========== CSV ========== */
   const rows = VL.csv.parse('Title,URL,Username,Password,Notes\r\n"Quote ""Inc""",https://a.com,bob,"p,w",line\r\nB,b.com,x,y,');

@@ -40,6 +40,10 @@ Honest limits:
 
 Open the old version (where the data lives) → download a backup. In this version: Settings → Backup & restore → *Restore…* → pick the file → enter the **old** master password and the **Secret Key** from your old Emergency Kit.
 
+## Browser extension
+
+`extension/` is a Chrome/Edge/Brave extension (Manifest V3) that uses your Vaultly account to create and use **passkeys**, and to autofill **passwords** and **authenticator codes** on any website. See [extension/README.md](extension/README.md) for install steps, the security model and its limits.
+
 ## Features
 
 | Feature | Where |
@@ -59,6 +63,7 @@ Open the old version (where the data lives) → download a backup. In this versi
 ```bash
 node tests/core.test.js   # crypto, TOTP vectors, full cloud flows vs the mock backend
 node tests/e2e.js         # real browser (Playwright + Chromium) against the mock backend
+node tests/extension.e2e.js  # loads the extension into Chromium: passkeys, autofill, lock/session
 ```
 
 ## License

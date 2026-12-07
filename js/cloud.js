@@ -8,6 +8,7 @@
 
   const session = { access: null, refresh: null, expiresAt: 0, user: null };
   let refreshing = null;
+  let sessionListener = null;
 
   const cfg = () => VL.config.supabase;
   const configured = () => !!(cfg() && /^https:\/\/[a-z0-9-]+\.supabase\.co$/.test(cfg().url) && cfg().key && !/YOUR_/i.test(cfg().key));
@@ -58,7 +59,14 @@
     session.refresh = d.refresh_token || session.refresh;
     session.expiresAt = Date.now() + (Number(d.expires_in) || 3600) * 1000;
     if (d.user) session.user = d.user;
+    notify();
   }
+
+  /* The browser extension keeps the session in memory-only extension storage between service-worker wake-ups. */
+  const exportSession = () => (session.access ? { access: session.access, refresh: session.refresh, expiresAt: session.expiresAt, user: session.user } : null);
+  function notify() { if (sessionListener) { try { sessionListener(exportSession()); } catch (e) { /* ignore */ } } }
+  function restoreSession(s) { session.access = s.access; session.refresh = s.refresh; session.expiresAt = s.expiresAt || 0; session.user = s.user || null; }
+  const onSession = (fn) => { sessionListener = fn; };
 
   function refresh() {
     if (refreshing) return refreshing;
@@ -109,7 +117,7 @@
     try { await raw('/auth/v1/logout?scope=local', { method: 'POST', headers: { Authorization: 'Bearer ' + token } }); } catch (e) { /* best effort */ }
   }
 
-  function clear() { session.access = null; session.refresh = null; session.expiresAt = 0; session.user = null; }
+  function clear() { session.access = null; session.refresh = null; session.expiresAt = 0; session.user = null; notify(); }
 
   const resend = (email) => raw('/auth/v1/resend' + rq(redirectUrl()), { method: 'POST', body: { type: 'signup', email } });
   const recover = (email) => raw('/auth/v1/recover' + rq(redirectUrl()), { method: 'POST', body: { email } });
@@ -163,6 +171,7 @@
   VL.cloud = {
     configured, redirectUrl,
     user: () => session.user, isSignedIn: () => !!session.access,
+    exportSession, restoreSession, onSession,
     signUp, signIn, signOut, clear, resend, recover, adoptSession, updatePassword, deleteAccount,
     getProfile, createProfile, updateProfile, listItems, upsertItems, deleteItems,
   };

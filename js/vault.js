@@ -165,7 +165,7 @@
     }
   }
 
-  async function signInWithKeys(email, keys, knownVk) {
+  async function signInWithKeys(email, keys, knownVk, opts) {
     try { await cloud().signIn(email, keys.authKey); } catch (e) {
       if (e.code === 'invalid_credentials' || (e.status === 400 && /invalid login/i.test(e.message))) { recordFailure(); throw err('Incorrect email or master password.', 'BAD_CREDENTIALS'); }
       if (e.code === 'email_not_confirmed' || /not confirmed/i.test(e.message)) throw err('Please confirm your email first. Check your inbox for the link from Vaultly.', 'EMAIL_NOT_CONFIRMED');
@@ -176,6 +176,10 @@
     let profile = await cloud().getProfile();
     let recoveryCode = null;
     let vkRaw;
+    if (!profile && opts && opts.noCreate) {
+      cloud().signOut().catch(() => {});
+      throw err('This account has no vault yet. Open the Vaultly website once, finish creating it (and save your Recovery Code), then come back.', 'NO_VAULT');
+    }
     if (!profile) { // first sign-in ever: create the vault
       vkRaw = randomBytes(32);
       const rec = C.generateRecoveryCode();
@@ -196,12 +200,23 @@
     return { firstTime: !!recoveryCode, recoveryCode };
   }
 
-  async function signIn(email, password) {
+  async function signIn(email, password, opts) {
     checkThrottle();
     email = normEmail(email);
     if (!validEmail(email)) throw err('Enter a valid email address.', 'BAD_EMAIL');
     if (!password) throw err('Enter your master password.', 'NO_PASSWORD');
-    return signInWithKeys(email, await C.deriveKeys(password, email));
+    return signInWithKeys(email, await C.deriveKeys(password, email), null, opts);
+  }
+
+  /* Browser-extension support: snapshot / restore an unlocked session (kept in memory-only extension storage). */
+  async function exportSession() {
+    need();
+    return { cloud: cloud().exportSession(), vk: b64e(await exportVkRaw()), profile: state.profile };
+  }
+  async function restoreSession(snap) {
+    if (!snap || !snap.cloud || !snap.vk) throw err('No session to restore.', 'NO_SESSION');
+    cloud().restoreSession(snap.cloud);
+    try { await begin(snap.cloud.user, snap.profile, b64d(snap.vk), null); } catch (e) { state.user = null; state.vk = null; cloud().clear(); throw e; }
   }
 
   async function lock() {
@@ -500,6 +515,7 @@
     addDevicePasskey, removeDevicePasskey, unlockWithPasskey, devicePasskeys: () => (state.user ? VL.device.getPasskeys(state.user.email) : []), deleteAccount,
     blankItem, saveItem, setTrashed, toggleFavorite, removeItem, emptyTrash, duplicateItem,
     addVault, renameVault, deleteVault, exportBackup, markBackedUp, readBackup, applyImport, importLogins, markTourDone,
+    exportSession, restoreSession,
     syncNow, syncStatus: () => Object.assign({}, syncInfo), onSync: (fn) => { syncListeners.add(fn); return () => syncListeners.delete(fn); },
     TRASH_DAYS,
   };
