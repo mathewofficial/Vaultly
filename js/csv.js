@@ -39,7 +39,7 @@
     username: ['username', 'login_username', 'user', 'login', 'email', 'user name', 'login_email'],
     password: ['password', 'login_password', 'pass'],
     notes: ['notes', 'note', 'extra', 'login_notes', 'comments'],
-    totp: ['totp', 'otpauth', 'login_totp', 'one-time password', 'otp', 'authenticator'],
+    totp: ['totp', 'otpauth', 'otpauth_uri', 'totp_secret', 'login_totp', 'one-time password', 'otp', 'authenticator'],
   };
 
   function toLogins(rows) {

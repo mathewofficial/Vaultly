@@ -151,6 +151,30 @@ const ok = (c, m) => { if (c) console.log('PASS', m); else { fails++; console.lo
   await page.waitForSelector('.row:has-text("Spotify") .avatar img');
   ok(true, 'and back on again');
 
+  // ---- import from another password manager (Bitwarden JSON with a passkey)
+  const kp = await require('crypto').webcrypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
+  const pkcs8 = Buffer.from(await require('crypto').webcrypto.subtle.exportKey('pkcs8', kp.privateKey)).toString('base64url');
+  const bwFile = path.join(OUT, 'bitwarden.json');
+  fs.writeFileSync(bwFile, JSON.stringify({ encrypted: false, folders: [], items: [
+    { type: 1, name: 'Dropbox', login: { username: 'ada', password: 'Drop-Box-9!', uris: [{ uri: 'https://dropbox.com' }] } },
+    { type: 1, name: 'Netflix', login: { username: 'ada@example.com', password: 'S3cure-Passw0rd!x', uris: [] } },
+    { type: 1, name: 'Passkey site', login: { username: 'ada', fido2Credentials: [{ credentialId: '7c6f1c3a-9a41-4d57-8f0e-0a1b2c3d4e5f', keyAlgorithm: 'ECDSA', keyCurve: 'P-256', keyValue: pkcs8, rpId: 'passkeys.example.com', rpName: 'Passkey site', userHandle: 'dXNlcg', userName: 'ada' }] } },
+    { type: 3, name: 'A card' },
+  ] }));
+  await page.click('[data-nav="settings"]');
+  await page.click('.set-row:has-text("Import from another password manager") button');
+  await page.setInputFiles('#im-file', bwFile);
+  await page.waitForSelector('.banner--ok:has-text("Bitwarden")');
+  const pv = await page.textContent('.modal');
+  ok(/1 passkey/.test(pv) && /already in your vault/.test(pv) && /1 item can.t be imported/.test(pv), 'import preview: counts, duplicate and skipped items');
+  await shot('06b-import');
+  await page.click('.modal button.btn--primary');
+  await toast(/Imported 2 items/);
+  await page.click('[data-nav="all"]');
+  await page.waitForSelector('.row:has-text("Dropbox")');
+  ok((await page.locator('.row:has-text("Passkey site")').count()) === 1, 'imported passkey appears in the vault');
+  ok(await page.evaluate(() => VL.vault.items().some((i) => i.type === 'passkey' && i.passkey.rpId === 'passkeys.example.com' && i.passkey.privateKeyJwk.d)), 'imported passkey keeps its private key');
+
   // ---- help page
   await page.click('[data-nav="help"]');
   await page.waitForSelector('[data-testid=guide-backup]');

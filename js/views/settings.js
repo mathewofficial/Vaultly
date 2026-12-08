@@ -88,21 +88,54 @@
     catch (e) { VL.ui.toast(e.name === 'NotAllowedError' ? 'Passkey setup was cancelled' : e.message, { type: 'error', icon: 'alert', duration: 6000 }); }
   }
 
-  function importCsvDialog(app) {
+  function importDialog(app) {
     const err = h('div', { class: 'banner banner--bad', role: 'alert', hidden: true });
-    const file = h('input', { type: 'file', accept: '.csv,text/csv', class: 'input', id: 'im-file' });
-    const m = VL.ui.modal({ title: 'Import logins from CSV', size: 'sm', body: h('div', { class: 'stack' },
-      h('p', { class: 'modal__text' }, 'Works with exports from 1Password, Chrome, Firefox, Bitwarden and most others. It needs a password column; title, url, username, notes and totp are picked up if present.'),
-      err, C.field('CSV file', file, null, 'im-file')),
-      footer: [h('button', { class: 'btn', type: 'button', onClick: () => m.close() }, 'Cancel'), h('button', { class: 'btn btn--primary', type: 'button', onClick: async () => {
-        err.hidden = true;
-        const f = file.files[0];
-        if (!f) { err.textContent = 'Choose a file.'; err.hidden = false; return; }
-        try {
-          const n = await VL.vault.importLogins(VL.csv.toLogins(VL.csv.parse(await f.text())));
-          m.close(); VL.ui.toast('Imported ' + n + ' login' + (n === 1 ? '' : 's'), { icon: 'check' }); app.refresh();
-        } catch (e) { err.textContent = e.message; err.hidden = false; }
-      } }, 'Import')] });
+    const showErr = (m) => { err.textContent = m || ''; err.hidden = !m; };
+    const file = h('input', { type: 'file', accept: '.csv,.json,.1pux,.zip,text/csv,application/json', class: 'input', id: 'im-file' });
+    const preview = h('div', { class: 'stack' });
+    const vaultSel = h('select', { class: 'select', id: 'im-vault', 'aria-label': 'Import into' }, VL.vault.vaults().map((v) => h('option', { value: v.id }, v.name)));
+    const go = h('button', { class: 'btn btn--primary', type: 'button', disabled: true }, 'Import');
+    let result = null;
+
+    file.addEventListener('change', async () => {
+      showErr(''); preview.replaceChildren(); result = null; go.disabled = true; go.textContent = 'Import';
+      const f = file.files[0];
+      if (!f) return;
+      try {
+        const r = await VL.importers.parseFile(f);
+        const { fresh, dupes } = VL.importers.splitDuplicates(r.items, VL.vault.items());
+        result = { fresh, r };
+        const count = (t) => fresh.filter((i) => i.type === t).length;
+        const bits = [count('login') + ' login' + (count('login') === 1 ? '' : 's')];
+        if (count('passkey')) bits.push(count('passkey') + ' passkey' + (count('passkey') === 1 ? '' : 's'));
+        if (count('note')) bits.push(count('note') + ' note' + (count('note') === 1 ? '' : 's'));
+        const withCode = fresh.filter((i) => i.totp).length;
+        preview.append(
+          h('div', { class: cx('banner', fresh.length ? 'banner--ok' : 'banner--warn') }, icon(fresh.length ? 'shieldCheck' : 'alert', 18), h('span', null, (fresh.length ? 'Ready to import from ' + r.label + ': ' + bits.join(', ') : 'Nothing new to import') + (withCode ? ' (' + withCode + ' with authenticator codes)' : '') + '.')),
+          dupes.length ? h('p', { class: 'field__hint' }, dupes.length + ' item' + (dupes.length === 1 ? ' is' : 's are') + ' already in your vault and will be skipped.') : null,
+          r.skipped.length ? h('details', { class: 'field__hint' }, h('summary', null, r.skipped.length + ' item' + (r.skipped.length === 1 ? '' : 's') + ' can’t be imported'),
+            h('ul', { class: 'guide__list' }, r.skipped.slice(0, 30).map((x) => h('li', null, h('b', null, x.title), ': ', x.reason)), r.skipped.length > 30 ? h('li', null, '…and ' + (r.skipped.length - 30) + ' more') : null)) : null,
+          fresh.length ? C.field('Import into', vaultSel, null, 'im-vault') : null);
+        go.disabled = !fresh.length;
+        go.textContent = fresh.length ? 'Import ' + fresh.length + ' item' + (fresh.length === 1 ? '' : 's') : 'Import';
+      } catch (e) { showErr(e.message); }
+    });
+
+    go.addEventListener('click', async () => {
+      if (!result) return;
+      go.disabled = true; go.textContent = 'Importing…';
+      try {
+        const n = await VL.vault.importLogins(result.fresh, vaultSel.value);
+        m.close(); VL.ui.toast('Imported ' + n + ' item' + (n === 1 ? '' : 's'), { icon: 'check' }); app.refresh();
+        if (VL.views.backup && !VL.views.backup.lastBackup()) setTimeout(() => VL.ui.toast('Tip: download a backup now (Settings → Backup & restore)', { icon: 'info', duration: 6000 }), 1200);
+      } catch (e) { showErr(e.message); go.disabled = false; go.textContent = 'Try again'; }
+    });
+
+    const m = VL.ui.modal({ title: 'Import from another password manager', size: 'md', body: h('div', { class: 'stack' },
+      h('p', { class: 'modal__text' }, 'Choose the file you exported: 1Password (.1pux or .csv), Bitwarden (.json, unencrypted, includes passkeys), or a .csv from Chrome, Firefox, LastPass, Dashlane and others. The file is read on this device only.'),
+      h('div', { class: 'banner banner--info' }, icon('info', 18), h('span', null, 'Passkeys from Chrome, Google Password Manager and iCloud Keychain can’t be exported by those apps. Save a new passkey on each site instead (the Vaultly extension makes that quick).')),
+      err, C.field('Export file', file, 'Delete the file afterwards. It contains your passwords unencrypted.', 'im-file'), preview),
+      footer: [h('button', { class: 'btn', type: 'button', onClick: () => m.close() }, 'Cancel'), go] });
   }
 
   async function exportCsv() {
@@ -178,7 +211,7 @@
         row('Product tour', 'Replay the quick walkthrough.', h('button', { class: 'btn btn--sm', type: 'button', onClick: () => VL.tour.start(app) }, icon('info', 14), 'Start tour'))),
 
       card('Import & export', null,
-        row('Import from CSV', 'Bring logins over from another password manager.', h('button', { class: 'btn btn--sm', type: 'button', onClick: () => importCsvDialog(app) }, icon('upload', 14), 'Import…')),
+        row('Import from another password manager', '1Password, Bitwarden (with passkeys), Chrome, Firefox, LastPass and more.', h('button', { class: 'btn btn--sm', type: 'button', onClick: () => importDialog(app) }, icon('upload', 14), 'Import…')),
         row('Export to CSV', 'Plain-text export of every item. Handle with care.', h('button', { class: 'btn btn--sm', type: 'button', onClick: exportCsv }, icon('download', 14), 'Export…'))),
 
       card('Danger zone', null,

@@ -46,6 +46,12 @@
         ol('On the sign-in screen click “Forgot master password?” and enter your email.', 'Open the email from Vaultly’s sign-in service and click the link. It brings you back here.', 'Enter your Recovery Code and choose a new master password.', 'Sign in with the new password. Your data is intact.'),
         p('No Recovery Code? Then nobody (including us) can decrypt the old data. You can erase the account from the same screen and start fresh, and then restore a JSON backup if you have one.')),
 
+      guide('import', 'upload', 'Import from another password manager', 'Chrome, 1Password, Bitwarden and more', false,
+        p('Export your data from the old app, then choose Settings → Import. Delete the exported file afterwards: it holds your passwords unencrypted.'),
+        ul('Chrome: passwords.google.com → Settings → Export passwords (a .csv file).', '1Password: File → Export → choose 1PUX (best) or CSV.', 'Bitwarden: Tools → Export vault → File format “.json” (not encrypted). Passkeys are included.', 'Firefox, LastPass, Dashlane and others: export a .csv file.'),
+        p('Passkeys: Chrome, Google Password Manager and iCloud Keychain don’t let you export passkeys, and I don’t know of a way around that. For those, sign in to the site and add a new passkey with the Vaultly extension.'),
+        h('div', { class: 'btn-row' }, btn('Open Settings → Import', 'sliders', () => app.go('settings')))),
+
       guide('old', 'history', 'Moving from the old local-only version', 'Import your old backup', false,
         p('Earlier versions of Vaultly kept your data only in one browser. If you downloaded a backup file from that version, you can bring it over:'),
         ol('Create an account (or sign in) in this version.', 'Go to Settings → Backup & restore → “Restore…” and choose the old backup file.', 'Enter your old master password and the Secret Key from your old Emergency Kit. Your items are re-encrypted and added to your vault.'),

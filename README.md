@@ -57,7 +57,8 @@ Open the old version (where the data lives) → download a backup. In this versi
 | Vaults (folders), favorites, search, trash with 30-day purge | `js/app.js` |
 | Interactive tour and Help guides (download/restore JSON, recovery, FAQ) | `js/views/tour.js`, `help.js` |
 | Backup reminders, sync status, offline handling | `js/app.js`, `js/views/backup.js` |
-| CSV import/export, light/dark/auto theme, responsive layout | `js/csv.js`, `css/` |
+| Import from 1Password (.1pux/.csv), Bitwarden (.json, incl. passkeys), Chrome/Firefox/LastPass (.csv) | `js/importers.js`, `js/csv.js` |
+| CSV export, light/dark/auto theme, responsive layout | `js/csv.js`, `css/` |
 
 ## Tests
 

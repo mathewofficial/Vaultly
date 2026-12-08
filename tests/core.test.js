@@ -7,7 +7,7 @@ const { createMockBackend } = require('./mock-backend');
 const JS = path.join(__dirname, '..', 'js') + '/';
 const store = {};
 globalThis.localStorage = { getItem: (k) => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = String(v); }, removeItem: (k) => { delete store[k]; } };
-for (const f of ['config', 'util', 'crypto', 'totp', 'generator', 'strength', 'passkeys', 'cloud', 'vault', 'watchtower', 'csv']) {
+for (const f of ['config', 'util', 'crypto', 'totp', 'generator', 'strength', 'passkeys', 'cloud', 'vault', 'watchtower', 'csv', 'importers']) {
   vm.runInThisContext(fs.readFileSync(JS + f + '.js', 'utf8'), { filename: f + '.js' });
 }
 vm.runInThisContext(fs.readFileSync(path.join(__dirname, '..', 'extension', 'js', 'match.js'), 'utf8'), { filename: 'match.js' });
@@ -325,6 +325,83 @@ const fresh = (o) => { const m = createMockBackend(Object.assign({ key: KEY }, o
   ok('extension/lib matches the shared web-app code (run: node extension/build.js)', libOk);
   let zipOk = true; try { execFileSync(process.execPath, [path.join(__dirname, '..', 'extension', 'pack.js'), '--check'], { stdio: 'pipe' }); } catch (e) { zipOk = false; }
   ok('downloads/vaultly-extension.zip matches the extension folder (run: node extension/pack.js)', zipOk);
+
+  /* ========== importers: Bitwarden (with passkeys), 1Password .1pux, CSV, duplicates ========== */
+  {
+    const zlib = require('zlib');
+    const { b64uE } = VL.util;
+    const kp = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
+    const pkcs8 = Buffer.from(await crypto.subtle.exportKey('pkcs8', kp.privateKey)).toString('base64url');
+    const uuid = '7c6f1c3a-9a41-4d57-8f0e-0a1b2c3d4e5f';
+    const bw = { encrypted: false, folders: [], items: [
+      { type: 1, name: 'Example', notes: 'n', favorite: true, fields: [{ name: 'PIN', value: '1234', type: 1 }], login: { username: 'ada', password: 'pw1', totp: 'JBSWY3DPEHPK3PXP', uris: [{ uri: 'https://example.com/login' }] } },
+      { type: 1, name: 'GitHub', login: { username: 'ada', password: '', uris: [{ uri: 'https://github.com' }], fido2Credentials: [{ credentialId: uuid, keyType: 'public-key', keyAlgorithm: 'ECDSA', keyCurve: 'P-256', keyValue: pkcs8, rpId: 'github.com', rpName: 'GitHub', userHandle: 'dXNlci0x', userName: 'ada', userDisplayName: 'Ada L', counter: '0', discoverable: 'true', creationDate: '2024-05-01T10:00:00Z' }] } },
+      { type: 1, name: 'Old RSA', login: { uris: [{ uri: 'https://rsa.example.org' }], fido2Credentials: [{ credentialId: 'abc', keyAlgorithm: 'RSASSA-PKCS1-v1_5', keyCurve: 'P-256', keyValue: 'AAAA', rpId: 'rsa.example.org' }] } },
+      { type: 2, name: 'Wifi', notes: 'secret words' },
+      { type: 3, name: 'Visa', card: {} },
+    ] };
+    const r = await VL.importers.fromBitwarden(bw);
+    const by = (t) => r.items.filter((i) => i.type === t);
+    ok('bitwarden: login with totp + custom field', by('login').some((i) => i.title === 'Example' && i.password === 'pw1' && i.totp && i.totp.secret && i.fields[0].label === 'PIN' && i.fields[0].secret === true && i.favorite));
+    ok('bitwarden: note imported', by('note').length === 1 && by('note')[0].notes === 'secret words');
+    ok('bitwarden: passkey becomes its own item (no empty login left behind)', by('passkey').length === 1 && !by('login').some((i) => i.title === 'GitHub'));
+    const ipk = by('passkey')[0].passkey;
+    ok('bitwarden: GUID credential id becomes the same bytes, base64url', ipk.credentialId === b64uE(Buffer.from(uuid.replace(/-/g, ''), 'hex')) && ipk.rpId === 'github.com' && ipk.userHandle === 'dXNlci0x');
+    const ch = crypto.getRandomValues(new Uint8Array(32));
+    const asr = await VL.passkeys.signAssertion(ipk, ch, 'https://github.com');
+    const pubOrig = await crypto.subtle.exportKey('jwk', kp.publicKey);
+    ok('imported passkey signs with the ORIGINAL key pair', ipk.publicKeyJwk.x === pubOrig.x && ipk.publicKeyJwk.y === pubOrig.y && (await VL.passkeys.verifyAssertion(pubOrig, asr, { challenge: ch, origin: 'https://github.com', rpId: 'github.com' })).ok);
+    ok('bitwarden: RSA passkey and card are reported as skipped', r.skipped.length === 2 && /ES256/.test(r.skipped.find((x) => /passkey/.test(x.title)).reason) && /cards/.test(r.skipped.find((x) => x.title === 'Visa').reason));
+    ok('bitwarden: encrypted export is refused with instructions', !!(await rejects(VL.importers.fromBitwarden({ encrypted: true, items: [] }))));
+
+    // 1Password .1pux built by hand (zip, deflate)
+    const crc = (b) => (zlib.crc32 ? zlib.crc32(b) : 0);
+    function makeZip(files) {
+      const parts = [], cd = []; let off = 0;
+      for (const [name, data] of Object.entries(files)) {
+        const nm = Buffer.from(name), raw = Buffer.from(data), def = zlib.deflateRawSync(raw);
+        const lh = Buffer.alloc(30); lh.writeUInt32LE(0x04034b50, 0); lh.writeUInt16LE(20, 4); lh.writeUInt16LE(8, 8); lh.writeUInt32LE(crc(raw) >>> 0, 14); lh.writeUInt32LE(def.length, 18); lh.writeUInt32LE(raw.length, 22); lh.writeUInt16LE(nm.length, 26);
+        const ch = Buffer.alloc(46); ch.writeUInt32LE(0x02014b50, 0); ch.writeUInt16LE(20, 4); ch.writeUInt16LE(20, 6); ch.writeUInt16LE(8, 10); ch.writeUInt32LE(crc(raw) >>> 0, 16); ch.writeUInt32LE(def.length, 20); ch.writeUInt32LE(raw.length, 24); ch.writeUInt16LE(nm.length, 28); ch.writeUInt32LE(off, 42);
+        parts.push(lh, nm, def); cd.push(ch, nm); off += 30 + nm.length + def.length;
+      }
+      const cdb = Buffer.concat(cd), end = Buffer.alloc(22); end.writeUInt32LE(0x06054b50, 0); end.writeUInt16LE(cd.length / 2, 8); end.writeUInt16LE(cd.length / 2, 10); end.writeUInt32LE(cdb.length, 12); end.writeUInt32LE(off, 16);
+      return Buffer.concat([...parts, cdb, end]);
+    }
+    const onep = { accounts: [{ vaults: [{ items: [
+      { item: { categoryUuid: '001', overview: { title: 'Netflix', url: 'https://netflix.com', urls: [{ label: 'x', url: 'https://www.netflix.com/login' }] }, details: { loginFields: [{ designation: 'username', value: 'ada@x.com' }, { designation: 'password', value: 'nf-pass' }], notesPlain: 'hi', sections: [{ fields: [{ title: 'one-time password', value: { totp: 'otpauth://totp/Netflix:ada?secret=JBSWY3DPEHPK3PXP&issuer=Netflix' } }, { title: 'PIN', value: { concealed: '9999' } }] }] } } },
+      { item: { categoryUuid: '003', overview: { title: 'Safe note' }, details: { notesPlain: 'combo 1-2-3' } } },
+      { item: { categoryUuid: '002', overview: { title: 'My card' }, details: {} } },
+      { trashed: true, item: { categoryUuid: '001', overview: { title: 'Deleted' }, details: { loginFields: [{ designation: 'password', value: 'x' }] } } },
+    ] }] }] };
+    const zipBuf = makeZip({ 'export.attributes': '{}', 'export.data': JSON.stringify(onep) });
+    const f1 = { name: 'x.1pux', arrayBuffer: async () => zipBuf.buffer.slice(zipBuf.byteOffset, zipBuf.byteOffset + zipBuf.length) };
+    const pr = await VL.importers.parseFile(f1);
+    const nf = pr.items.find((i) => i.title === 'Netflix');
+    ok('1pux: unzips and reads login, both urls, totp, custom field', pr.format === '1pux' && nf.username === 'ada@x.com' && nf.password === 'nf-pass' && nf.urls.length === 2 && nf.totp && nf.totp.issuer === 'Netflix' && nf.fields[0].label === 'PIN');
+    ok('1pux: note kept, card skipped, trashed ignored', pr.items.some((i) => i.type === 'note' && i.notes === 'combo 1-2-3') && pr.skipped.length === 1 && !pr.items.some((i) => i.title === 'Deleted'));
+    let cliOk = true;
+    try {
+      const os = require('os'), fsx = require('fs'), cp = require('child_process');
+      const dir = fsx.mkdtempSync(path.join(os.tmpdir(), 'vl-1pux-'));
+      fsx.writeFileSync(path.join(dir, 'export.data'), JSON.stringify(onep));
+      cp.execFileSync('zip', ['-q', path.join(dir, 'a.1pux'), 'export.data'], { cwd: dir });
+      const b = fsx.readFileSync(path.join(dir, 'a.1pux'));
+      const r2 = await VL.importers.parseFile({ name: 'a.1pux', arrayBuffer: async () => b.buffer.slice(b.byteOffset, b.byteOffset + b.length) });
+      cliOk = r2.items.length === 2;
+    } catch (e) { if (e.code !== 'ENOENT') cliOk = false; }
+    ok('1pux: reads a zip made by the real zip tool too', cliOk);
+    ok('zip without export.data is refused', !!(await rejects(VL.importers.parseFile({ name: 'a.zip', arrayBuffer: async () => { const z = makeZip({ 'other.txt': 'x' }); return z.buffer.slice(z.byteOffset, z.byteOffset + z.length); } }))));
+
+    const ab = (str) => { const b = Buffer.from(str); return b.buffer.slice(b.byteOffset, b.byteOffset + b.length); };
+    const csvF = { name: 'chrome.csv', arrayBuffer: async () => ab('name,url,username,password,note\nGmail,https://mail.google.com,me,pw,\n') };
+    const cr = await VL.importers.parseFile(csvF);
+    ok('csv: chrome format', cr.format === 'csv' && cr.items.length === 1 && cr.items[0].title === 'Gmail');
+    const jf = await rejects(VL.importers.parseFile({ name: 'b.json', arrayBuffer: async () => ab(JSON.stringify({ format: 'vaultly-backup', records: [] })) }));
+    ok('a Vaultly backup is pointed to Restore', jf && /Restore/.test(jf.message));
+
+    const d = VL.importers.splitDuplicates([...r.items, ...r.items.slice(0, 2)], [{ type: 'login', title: 'Example', username: 'ada', password: 'pw1', urls: ['https://example.com'] }]);
+    ok('duplicates: existing login and repeated rows are dropped', d.fresh.length === r.items.length - 1 && d.dupes.length === 3);
+  }
 
   /* ========== CSV ========== */
   const rows = VL.csv.parse('Title,URL,Username,Password,Notes\r\n"Quote ""Inc""",https://a.com,bob,"p,w",line\r\nB,b.com,x,y,');
