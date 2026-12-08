@@ -31,6 +31,9 @@ const ok = (c, m) => { if (c) console.log('PASS', m); else { fails++; console.lo
   page.on('pageerror', (e) => errors.push(e.message));
   page.on('console', (m) => { if (m.type() === 'error' && !/Failed to load resource/.test(m.text())) errors.push(m.text()); });
   await mock.playwrightRoute(page, URL_);
+  const iconHits = [];
+  const ICON = '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32"><rect width="32" height="32" rx="6" fill="#e50914"/></svg>';
+  await page.route('https://icons.duckduckgo.com/**', (r) => { const u = r.request().url(); iconHits.push(u); if (/spotify\.com/.test(u)) r.fulfill({ status: 200, contentType: 'image/svg+xml', body: ICON }); else r.fulfill({ status: 404, body: '' }); });
   await page.route('https://api.pwnedpasswords.com/**', (r) => r.fulfill({ status: 200, body: '' }));
 
   const PW = 'correct horse battery staple';
@@ -115,6 +118,38 @@ const ok = (c, m) => { if (c) console.log('PASS', m); else { fails++; console.lo
   await toast(/Item added/);
   ok(true, 'stored passkey saved');
   ok(Array.from(mock.state.items.values()).filter((r) => r.kind === 'item').length === 3, 'three items on server');
+
+  // ---- site logos instead of letters
+  await addItem('Login');
+  await page.fill('#f-title', 'Spotify');
+  await page.fill('input[aria-label="Website 1"]', 'spotify.com');
+  await page.waitForSelector('.dhead .avatar.has-img img', { timeout: 6000 });
+  ok(true, 'typing a website swaps the letters for its logo in the editor');
+  await page.fill('#f-user', 'ada'); await page.fill('#f-password', 'Sp0tify-Pass-123!');
+  await page.click('text=Save item');
+  await toast(/Item added/);
+  await page.click('[data-nav="all"]');
+  await page.waitForSelector('.row:has-text("Spotify") .avatar.has-img img');
+  ok((await page.locator('.row:has-text("Netflix") .avatar img').count()) === 0, 'items without a website keep their letters');
+  ok((await page.locator('.row:has-text("Spotify") .avatar img').getAttribute('referrerpolicy')) === 'no-referrer', 'logo requests send no referrer');
+  ok(iconHits.length > 0 && iconHits.every((u) => /^https:\/\/icons\.duckduckgo\.com\/ip3\/[a-z0-9.-]+\.ico$/.test(u)), 'only bare domains are sent to the icon service: ' + iconHits.map((u) => u.split('/').pop()).join(','));
+  await addItem('Login');
+  await page.fill('#f-title', 'Intranet');
+  const before = iconHits.length;
+  await page.fill('input[aria-label="Website 1"]', 'http://192.168.0.5:8080/admin');
+  await page.waitForTimeout(900);
+  ok(iconHits.length === before && (await page.locator('.dhead .avatar img').count()) === 0, 'no logo lookup for IPs and local addresses');
+  await page.click('button:has-text("Cancel")');
+  await page.click('[data-nav="settings"]');
+  await page.click('[aria-label="Website logos"], .set-row:has-text("Website logos") .switch');
+  await page.click('[data-nav="all"]');
+  await page.waitForSelector('.row:has-text("Spotify")');
+  ok((await page.locator('.row .avatar img').count()) === 0, 'turning logos off in Settings goes back to letters');
+  await page.click('[data-nav="settings"]');
+  await page.click('[aria-label="Website logos"], .set-row:has-text("Website logos") .switch');
+  await page.click('[data-nav="all"]');
+  await page.waitForSelector('.row:has-text("Spotify") .avatar img');
+  ok(true, 'and back on again');
 
   // ---- help page
   await page.click('[data-nav="help"]');

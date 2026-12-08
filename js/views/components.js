@@ -8,12 +8,35 @@
   const TYPE_LABEL = { login: 'Login', passkey: 'Passkey', totp: 'Authenticator', note: 'Secure Note' };
   const TYPE_ICON = { login: 'key', passkey: 'fingerprint', totp: 'clock', note: 'note' };
 
+  /* Site logos come from DuckDuckGo's icon service (only the domain is sent). Letters are the fallback. */
+  const iconOk = new Set();
+  const iconBad = new Set();
+  function clearIcon(el) { const old = el.querySelector('img'); if (old) old.remove(); el.classList.remove('has-img'); }
+  function setIcon(el, host) {
+    el._host = host;
+    clearIcon(el);
+    if (!host || !VL.prefs.get('siteIcons') || iconBad.has(host)) return;
+    const img = new Image();
+    img.alt = ''; img.decoding = 'async'; img.draggable = false; img.referrerPolicy = 'no-referrer';
+    const show = () => { if (el._host !== host) return; clearIcon(el); el.append(img); el.classList.add('has-img'); };
+    img.onload = () => { if (img.naturalWidth < 8) { iconBad.add(host); return; } iconOk.add(host); show(); };
+    img.onerror = () => { iconBad.add(host); if (el._host === host) clearIcon(el); };
+    img.src = VL.util.iconUrl(host);
+    if (iconOk.has(host)) show(); // already fetched this session: no flicker
+  }
+  /** (Re)draw an avatar from an item's current title / website. */
+  function refreshAvatar(el, item) {
+    const seed = (item.type === 'passkey' && item.passkey && item.passkey.rpId) || item.title || '?';
+    el.style.setProperty('--hue', String(VL.util.hashHue(String(seed).toLowerCase())));
+    const t = el.querySelector('.avatar__t');
+    t.replaceChildren(item.type === 'note' ? icon('note', Math.round((parseFloat(el.style.getPropertyValue('--size')) || 40) * 0.5)) : VL.util.initials(item.title || seed));
+    const host = VL.util.siteHost(item);
+    if (host !== el._host || !el.querySelector('img')) setIcon(el, host);
+  }
   function avatar(item, size) {
     size = size || 40;
-    const seed = (item.type === 'passkey' && item.passkey && item.passkey.rpId) || item.title || '?';
-    const el = h('span', { class: 'avatar', style: { '--hue': String(VL.util.hashHue(String(seed).toLowerCase())), '--size': size + 'px' } });
-    if (item.type === 'note') el.append(icon('note', Math.round(size * 0.5)));
-    else el.append(VL.util.initials(item.title || seed));
+    const el = h('span', { class: 'avatar', style: { '--size': size + 'px' } }, h('span', { class: 'avatar__t' }));
+    refreshAvatar(el, item);
     return el;
   }
 
@@ -147,5 +170,5 @@
       '<li>Nobody, including Vaultly, can recover your data without your master password or this code.</li></ol></body></html>';
   }
 
-  VL.comp = { recoveryKit, recoveryKitHtml, TYPE_LABEL, TYPE_ICON, avatar, strengthMeter, passwordInput, colorize, totpWidget, ring, frow, copyBtn, emptyState, field, switchEl, segmented };
+  VL.comp = { recoveryKit, recoveryKitHtml, TYPE_LABEL, TYPE_ICON, avatar, refreshAvatar, strengthMeter, passwordInput, colorize, totpWidget, ring, frow, copyBtn, emptyState, field, switchEl, segmented };
 })(globalThis);

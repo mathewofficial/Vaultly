@@ -174,6 +174,7 @@
           const b = h('button', { type: 'button', class: 'swatch', style: { '--c': c }, title: k, 'aria-label': k, 'aria-pressed': String(P.get('accent') === k), onClick: () => { applyAccent(k); b.parentNode.querySelectorAll('.swatch').forEach((x) => x.setAttribute('aria-pressed', 'false')); b.setAttribute('aria-pressed', 'true'); } });
           return b;
         }))),
+        row('Website logos', 'Show each site’s logo instead of letters. This asks DuckDuckGo’s icon service for the logo of each site’s domain (nothing else), so turn it off if you’d rather not share which sites you use.', C.switchEl(P.get('siteIcons'), (v) => { P.set('siteIcons', v); app.refresh(); }, 'Website logos').querySelector('.switch')),
         row('Product tour', 'Replay the quick walkthrough.', h('button', { class: 'btn btn--sm', type: 'button', onClick: () => VL.tour.start(app) }, icon('info', 14), 'Start tour'))),
 
       card('Import & export', null,

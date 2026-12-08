@@ -91,6 +91,21 @@
   function hostFromUrl(u) {
     try { return new URL(normalizeUrl(u)).hostname.replace(/^www\./, ''); } catch (e) { return ''; }
   }
+  /** A real public hostname (not an IP, localhost or an intranet name), else ''. */
+  function publicHost(h) {
+    h = String(h || '').toLowerCase();
+    if (!/^[a-z0-9-]+(\.[a-z0-9-]+)*\.[a-z]{2,}$/.test(h)) return '';
+    return /\.(local|localhost|internal|lan|home|corp|test|invalid|example)$/.test(h) ? '' : h;
+  }
+  /** Which website's logo belongs to this item: the passkey's site, else the first usable website. */
+  function siteHost(item) {
+    if (!item || item.type === 'note') return '';
+    if (item.type === 'passkey' && item.passkey && item.passkey.rpId) { const r = publicHost(item.passkey.rpId); if (r) return r; }
+    for (const u of item.urls || []) { const hst = publicHost(hostFromUrl(u)); if (hst) return hst; }
+    return '';
+  }
+  const iconUrl = (host) => 'https://icons.duckduckgo.com/ip3/' + encodeURIComponent(host) + '.ico';
+
   function isHttpUrl(u) {
     try { const p = new URL(normalizeUrl(u)).protocol; return p === 'https:' || p === 'http:'; } catch (e) { return false; }
   }
@@ -134,7 +149,7 @@
   const PREF_KEY = 'vaultly.prefs.v1';
   const DEFAULT_PREFS = {
     theme: 'auto', accent: 'blue', autolockMin: 5, lockOnHide: false,
-    clipboardClearSec: 30, sort: 'updated', backupNudgeUntil: 0,
+    clipboardClearSec: 30, sort: 'updated', backupNudgeUntil: 0, siteIcons: true,
   };
   function ls() { try { return g.localStorage || null; } catch (e) { return null; } }
   let prefCache = null;
@@ -166,7 +181,7 @@
   VL.util = {
     enc, dec, concat, randomBytes, randomInt, hex,
     b64e, b64d, b64uE, b64uD, b32encode, b32decode,
-    uid, normalizeUrl, hostFromUrl, isHttpUrl, hashHue, initials, debounce, sleep,
+    uid, normalizeUrl, hostFromUrl, publicHost, siteHost, iconUrl, isHttpUrl, hashHue, initials, debounce, sleep,
     fmtDate, fmtDateTime, timeAgo,
   };
 })(globalThis);

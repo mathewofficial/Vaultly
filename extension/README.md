@@ -30,6 +30,7 @@ Passkeys, passwords and authenticator codes from your Vaultly vault, on any webs
 - These are **synced software passkeys**, like those in other password managers. Sites that insist on hardware-bound keys or attestation won't accept them. Choose "Use another method" there.
 - Passkeys created by the extension only exist in your vault, so use them where Vaultly's extension is installed. Browser-native passkeys you made earlier aren't imported.
 - The "same site" rule uses a small built-in list of multi-part suffixes (`co.uk`, `com.au`, …), not the full Public Suffix List.
+- Website logos are fetched from DuckDuckGo's icon service (only the domain is sent). Turn them off in the popup's settings.
 - Copied passwords aren't cleared from the clipboard automatically.
 - Not on the Chrome Web Store, and no Firefox build yet.
 - Tested in headless Chromium against a test site that verifies the WebAuthn responses, not against real-world sites.

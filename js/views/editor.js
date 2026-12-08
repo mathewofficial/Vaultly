@@ -19,12 +19,9 @@
     const textInput = (key, o) => h('input', Object.assign({ class: 'input', type: 'text', value: item[key] || '', onInput: bind(key), spellcheck: false, autocomplete: 'off' }, o || {}));
 
     const av = C.avatar(Object.assign({}, item, { title: item.title || '?' }), 48);
-    const syncAvatar = () => {
-      const t = (item.title || '').trim();
-      const seed = (item.type === 'passkey' && item.passkey && item.passkey.rpId) || t || '?';
-      av.style.setProperty('--hue', String(VL.util.hashHue(String(seed).toLowerCase())));
-      if (item.type !== 'note') av.textContent = VL.util.initials(t || seed);
-    };
+    const syncAvatar = () => C.refreshAvatar(av, item);
+    const syncAvatarSoon = VL.util.debounce(syncAvatar, 600); // wait until you stop typing before asking for a logo
+    Object.defineProperty(item, '_onUrls', { value: syncAvatarSoon, enumerable: false, writable: true, configurable: true });
     const title = textInput('title', { id: 'f-title', placeholder: item.type === 'totp' ? 'e.g. GitHub' : item.type === 'note' ? 'Note title' : 'e.g. Netflix', autofocus: true, onInput: (e) => { item.title = e.target.value; syncAvatar(); } });
     const vaultSel = h('select', { class: 'select', id: 'f-vault', value: item.vaultId, onChange: (e) => { item.vaultId = e.target.value; } },
       VL.vault.vaults().map((v) => h('option', { value: v.id }, v.name)));
@@ -101,7 +98,7 @@
     const list = h('div', { class: 'stack stack--tight' });
     function draw() {
       list.replaceChildren(...item.urls.map((u, i) => h('div', { class: 'input-wrap' },
-        h('input', { class: 'input', type: 'text', value: u, placeholder: 'example.com', 'aria-label': 'Website ' + (i + 1), spellcheck: false, autocomplete: 'off', inputmode: 'url', onInput: (e) => { item.urls[i] = e.target.value; } }),
+        h('input', { class: 'input', type: 'text', value: u, placeholder: 'example.com', 'aria-label': 'Website ' + (i + 1), spellcheck: false, autocomplete: 'off', inputmode: 'url', onInput: (e) => { item.urls[i] = e.target.value; if (item._onUrls) item._onUrls(); } }),
         item.urls.length > 1 ? h('div', { class: 'input-adorn' }, h('button', { class: 'icon-btn icon-btn--sm', type: 'button', 'aria-label': 'Remove website', onClick: () => { item.urls.splice(i, 1); draw(); } }, icon('x', 16))) : null)));
     }
     draw();

@@ -31,6 +31,7 @@ Run locally: `node server.js` → http://localhost:5173 (passkey unlock needs `h
 Honest limits:
 
 - Forget the master password **and** lose the Recovery Code → the data cannot be recovered by anyone. That is the point of end-to-end encryption. Keep a backup file and the Recovery Code in different safe places.
+- Website logos are fetched from DuckDuckGo's icon service, which sees the domains of your items. Turn this off in Settings → Appearance.
 - The server (and Supabase) can see your email, sign-in times and roughly how many/how large your items are.
 - Anyone who can change the files served from your site could change the code that handles your password. On GitHub Pages that is whoever controls the repo, so protect your GitHub account with 2FA. All Vaultly sites under `USERNAME.github.io` share one browser origin; don't host other untrusted apps there.
 - Passkey *items* are records in your vault. Vaultly isn't a browser extension, so it can't autofill them into other sites. Passkey *unlock* is per device and uses the WebAuthn PRF extension (needs a recent browser and authenticator).

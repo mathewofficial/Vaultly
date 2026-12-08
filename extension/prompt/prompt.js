@@ -22,7 +22,7 @@
   window.addEventListener('pagehide', () => clearInterval(keepAlive));
 
   const decline = (fallback) => async () => { try { await call({ cmd: 'prompt.decline', id, fallback }); } catch (e) { /* ignore */ } window.close(); };
-  const siteLine = (s) => el('div', { class: 'siteline' }, el('div', { class: 'av' }, (s.rpName[0] || '?').toUpperCase()), el('div', { class: 'row__t' }, el('b', null, s.rpName), el('span', null, s.rpId)));
+  const siteLine = (s) => el('div', { class: 'siteline' }, VL_LOGO.fill(el('div', { class: 'av' }, (s.rpName[0] || '?').toUpperCase()), s.rpId, s.siteIcons !== false), el('div', { class: 'row__t' }, el('b', null, s.rpName), el('span', null, s.rpId)));
   const other = (s) => el('button', { class: 'btn btn--block', type: 'button', 'data-testid': 'fallback', onClick: decline(true) }, 'Use another method');
   const cancel = () => el('button', { class: 'btn btn--block', type: 'button', onClick: decline(false) }, 'Cancel');
 

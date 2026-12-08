@@ -8,7 +8,7 @@ const VL = globalThis.VL;
 const V = VL.vault;
 const M = VL.match;
 const { b64uD } = VL.util;
-const DEFAULTS = { autolockMin: 15, passkeys: true, autofill: true, disabledSites: [] };
+const DEFAULTS = { autolockMin: 15, passkeys: true, autofill: true, siteIcons: true, disabledSites: [] };
 const CONTENT_CMDS = new Set(['af.matches', 'af.fill', 'af.code', 'af.unlock', 'pk.request', 'pk.cancel', 'pk.config']);
 const pending = new Map(); // passkey requests waiting for the user
 
@@ -240,7 +240,7 @@ async function handle(msg, sender) {
       const o = r.options;
       const { email } = await chrome.storage.local.get('email');
       return {
-        kind: r.kind, origin: r.origin, rpId: r.rpId, unlocked, email: email || '',
+        kind: r.kind, origin: r.origin, rpId: r.rpId, unlocked, email: email || '', siteIcons: (await settings()).siteIcons,
         user: r.kind === 'create' ? { name: (o.user && o.user.name) || '', displayName: (o.user && o.user.displayName) || '' } : null,
         rpName: r.kind === 'create' ? (o.rp && o.rp.name) || r.rpId : r.rpId,
         candidates: unlocked && r.kind === 'get' ? candidates(r).map((i) => ({ id: i.id, username: i.passkey.username || i.username || '', displayName: i.passkey.displayName || '', lastUsedAt: i.passkey.lastUsedAt || null })) : [],

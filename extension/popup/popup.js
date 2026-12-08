@@ -76,7 +76,7 @@
         if (it.hasPassword) acts.push(act('Pass', 'Copy password', () => copy(it.id, 'password', 'Password')));
         if (it.hasTotp) acts.push(act('Code', 'Copy one-time code', () => copy(it.id, 'code', 'Code')));
         rows.push(el('div', { class: 'row', 'data-testid': 'item', 'data-title': it.title },
-          el('div', { class: 'av' }, (it.title[0] || '?').toUpperCase()),
+          VL_LOGO.fill(el('div', { class: 'av' }, (it.title[0] || '?').toUpperCase()), it.host, status.settings.siteIcons !== false),
           el('div', { class: 'row__t' }, el('b', null, it.title), el('span', null, (it.hasPasskey ? 'Passkey · ' : '') + (it.username || it.host))),
           el('div', { class: 'row__a' }, acts)));
       }
@@ -100,6 +100,7 @@
       el('div', { class: 'pad' },
         toggle('Passkeys', 'Offer to save and use passkeys from your vault', 'passkeys'),
         toggle('Autofill', 'Show a menu on login and code fields', 'autofill'),
+        toggle('Website logos', 'Ask DuckDuckGo’s icon service for each site’s logo (only the domain is sent)', 'siteIcons'),
         el('label', null, 'Auto-lock after inactivity', lockSel),
         tabHost ? el('button', { class: 'btn', onClick: async () => { const set = new Set(s.disabledSites || []); if (off) set.delete(base); else set.add(base); await save({ disabledSites: Array.from(set) }); settings(status); } }, off ? 'Turn Vaultly back on for ' + base : 'Turn off Vaultly on ' + base) : null,
         el('p', null, 'Signed in as ' + status.email), el('a', { href: VL_EXT.appUrl, target: '_blank', rel: 'noopener' }, 'Open the Vaultly website (backups, recovery, settings)')));
