@@ -103,9 +103,15 @@
     if (host && host.isConnected) return;
     host = document.createElement('div');
     root = host.attachShadow({ mode: 'closed' });
-    const sheet = new CSSStyleSheet();
-    sheet.replaceSync(CSS);
-    root.adoptedStyleSheets = [sheet];
+    try { // constructable stylesheet: not subject to the page's CSP
+      const sheet = new CSSStyleSheet();
+      sheet.replaceSync(CSS);
+      root.adoptedStyleSheets = [sheet];
+    } catch (e) { // some browsers refuse sheets made in the content-script realm: fall back to a <style> element
+      const st = document.createElement('style');
+      st.textContent = CSS;
+      root.append(st);
+    }
     host.addEventListener('mousedown', (e) => e.preventDefault(), true); // keep focus in the page's field
     (document.documentElement).appendChild(host);
   }
@@ -121,7 +127,7 @@
 
   function show(el, rows) {
     ensureHost();
-    root.replaceChildren();
+    for (const n of Array.from(root.childNodes)) if (n.nodeName !== 'STYLE') n.remove();
     const box = document.createElement('div');
     box.className = 'm';
     box.setAttribute('role', 'menu');

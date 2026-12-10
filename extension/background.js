@@ -1,8 +1,10 @@
-/* Vaultly extension — service worker. The only place the vault is unlocked.
+/* Vaultly extension — background service worker (Chrome) / event page (Firefox). The only place the vault is unlocked.
  * Popup, passkey prompt and page scripts all talk to it by message, so there is exactly one session
  * (refresh tokens are single-use). The unlocked session lives in chrome.storage.session, which is
  * memory-only, never synced, and not readable by content scripts. */
-importScripts('lib/config.js', 'lib/util.js', 'lib/crypto.js', 'lib/totp.js', 'lib/passkeys.js', 'lib/cloud.js', 'lib/vault.js', 'js/match.js');
+// Chrome/Edge/Brave run this as a service worker and load the libraries here; Firefox runs it as an event
+// page whose manifest lists the same files in the same order, so there is nothing to import.
+if (typeof importScripts === 'function') importScripts('lib/config.js', 'lib/util.js', 'lib/crypto.js', 'lib/totp.js', 'lib/passkeys.js', 'lib/cloud.js', 'lib/vault.js', 'js/match.js');
 
 const VL = globalThis.VL;
 const V = VL.vault;

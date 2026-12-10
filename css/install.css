@@ -38,3 +38,5 @@ body.inst { margin: 0; background: var(--bg); color: var(--text); font-family: v
 .inst a.btn--primary, .inst .btn--primary { background: var(--accent); border-color: var(--accent); color: #fff; }
 .inst a.btn--primary:hover, .inst .btn--primary:hover { background: var(--accent-strong, var(--accent)); filter: brightness(1.05); }
 .inst .btn:focus-visible, .inst .inst__tab:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+.inst [hidden], .inst__hint[hidden] { display: none !important; }

@@ -32,11 +32,14 @@ Passkeys, passwords and authenticator codes from your Vaultly vault, on any webs
 - The "same site" rule uses a small built-in list of multi-part suffixes (`co.uk`, `com.au`, …), not the full Public Suffix List.
 - Website logos are fetched from DuckDuckGo's icon service (only the domain is sent). Turn them off in the popup's settings.
 - Copied passwords aren't cleared from the clipboard automatically.
-- Not on the Chrome Web Store, and no Firefox build yet.
+- Not on the Chrome Web Store or Firefox Add-ons (addons.mozilla.org).
+- **Firefox:** a separate build (`manifest.firefox.json`, packed as `downloads/vaultly-firefox.zip`; needs Firefox 128+). Loaded through `about:debugging` it is temporary and disappears when Firefox closes, because it isn't signed by Mozilla. Everything else is the same code, but it has **never been run in Firefox**: the sandbox it was built in has no Firefox, so it is only checked by static tests (manifest consistency and file lists).
 - Tested in headless Chromium against a test site that verifies the WebAuthn responses, not against real-world sites.
 
 ## For developers
 
 `extension/lib/` holds copies of the shared web-app code (`../js/{config,util,crypto,totp,passkeys,cloud,vault}.js`). After changing any of them run `node extension/build.js`. `npm test` checks that the copies are in sync. If you use a different Supabase project, change `lib/config.js` (via `js/config.js` and the build) **and** `host_permissions` in `manifest.json`.
+
+Firefox uses an event page instead of a service worker, so `manifest.firefox.json` lists the same scripts as the `importScripts` line in `background.js`, in the same order (a test checks this). `node extension/pack.js` builds both zips, swapping in the Firefox manifest for `downloads/vaultly-firefox.zip`. To make a permanent Firefox install, submit the zip to addons.mozilla.org (a free developer account; "unlisted" gets you a signed file without a public listing).
 
 `npm run test:extension` loads the extension into Chromium with a mock Supabase and a test relying party.

@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Install the Vaultly extension</title>
-  <meta name="description" content="Add Vaultly passkeys, password autofill and authenticator codes to Chrome, Edge or Brave.">
+  <meta name="description" content="Add Vaultly passkeys, password autofill and authenticator codes to Chrome, Edge, Brave or Firefox.">
   <meta name="color-scheme" content="light dark">
   <meta name="referrer" content="no-referrer">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
@@ -22,10 +22,10 @@
   <main class="inst__main">
     <section class="inst__hero">
       <h1>Vaultly for your browser</h1>
-      <p>Use your passkeys, passwords and authenticator codes on any website. Works in Chrome, Edge and Brave.</p>
+      <p>Use your passkeys, passwords and authenticator codes on any website. Works in Chrome, Edge, Brave and Firefox.</p>
       <div class="inst__cta">
         <a class="btn btn--primary btn--lg" id="dl" href="downloads/vaultly-extension.zip" download>Download the extension (.zip)</a>
-        <span class="inst__meta" id="meta">Version 1.1.0 · free</span>
+        <span class="inst__meta" id="meta">Version 1.1.1 · free</span>
       </div>
       <p class="inst__note">Not on the Chrome Web Store yet, so you install it yourself in about a minute. The steps are below.</p>
     </section>
@@ -36,8 +36,9 @@
         <button class="inst__tab is-on" role="tab" aria-selected="true" data-addr="chrome://extensions" type="button">Chrome</button>
         <button class="inst__tab" role="tab" aria-selected="false" data-addr="edge://extensions" type="button">Edge</button>
         <button class="inst__tab" role="tab" aria-selected="false" data-addr="brave://extensions" type="button">Brave</button>
+        <button class="inst__tab" role="tab" aria-selected="false" data-addr="about:debugging#/runtime/this-firefox" data-ff="1" type="button">Firefox</button>
       </div>
-      <ol class="inst__steps">
+      <ol class="inst__steps" id="steps-chromium">
         <li><div><b>Download and unzip.</b> Click the button above, then unzip the file into a folder you'll keep, like <code>Documents/vaultly-extension</code>. Your browser loads the extension from that folder every time, so don't delete or move it.</div></li>
         <li>
           <div><b>Open your browser's extensions page.</b> Copy this address and paste it into a new tab (browsers don't let websites open it for you):
@@ -48,6 +49,17 @@
         <li><div><b>Click “Load unpacked”</b> and choose the unzipped folder, the one that contains <code>manifest.json</code>.</div></li>
         <li><div><b>Pin it and sign in.</b> Click the puzzle-piece icon in the toolbar, pin Vaultly, open it, and sign in with your Vaultly email and master password.</div></li>
       </ol>
+      <ol class="inst__steps" id="steps-firefox" hidden>
+        <li><div><b>Download and unzip.</b> Use the Firefox download button above (it's a different file from the Chrome one), then unzip it into a folder you'll keep, like <code>Documents/vaultly-firefox</code>.</div></li>
+        <li>
+          <div><b>Open Firefox's debugging page.</b> Copy this address and paste it into a new tab:
+            <div class="inst__addr"><code id="addr-ff">about:debugging#/runtime/this-firefox</code><button class="btn btn--sm" id="copy-ff" type="button">Copy</button></div>
+          </div>
+        </li>
+        <li><div><b>Click “Load Temporary Add-on…”</b> and choose the file <code>manifest.json</code> inside the unzipped folder.</div></li>
+        <li><div><b>Pin it and sign in.</b> Click the puzzle-piece icon, pin Vaultly, open it, and sign in with your Vaultly email and master password.</div></li>
+      </ol>
+      <p class="inst__hint" id="ff-warn" hidden><b>Firefox forgets it on restart.</b> Add-ons loaded this way are removed when Firefox closes, so you'd repeat these steps each time. Firefox only keeps an add-on permanently if Mozilla has signed it, and Vaultly isn't signed yet. Firefox 128 or newer is required.</p>
       <p class="inst__hint">Don't have an account yet? <a href="./">Create one in the Vaultly app first</a>. The extension can't create accounts, because you must save your Recovery Code there.</p>
     </section>
 
@@ -70,10 +82,11 @@
       <h2>Good to know</h2>
       <ul class="inst__list">
         <li><b>Your vault stays encrypted.</b> It's only unlocked inside the extension, in memory, and locks after 15 idle minutes (you can change that), when you close the browser, or when your screen locks.</li>
+        <li><b>Firefox 128 or newer</b> is needed, and the Firefox version has not been tested as much as the Chrome one.</li>
         <li><b>Chrome may show a warning</b> about developer-mode extensions when it starts. That's normal for extensions installed this way. You can dismiss it.</li>
         <li><b>Updating:</b> download the new zip, replace the contents of your folder, then press the refresh icon on the extension's card.</li>
         <li><b>Limits:</b> the browser's own passkey suggestion dropdown and sign-in forms embedded from other sites aren't handled by Vaultly. Those go to the browser as usual. Sites that require hardware-bound passkeys won't accept Vaultly's synced passkeys.</li>
-        <li><b>Safari and Firefox</b> aren't supported yet.</li>
+        <li><b>Safari</b> isn't supported yet.</li>
       </ul>
     </section>
   </main>

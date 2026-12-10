@@ -65,7 +65,7 @@
         ul('Passkey items store a passkey’s details (site, user, key) in your encrypted vault so you have a record.', 'Passkey unlock (Settings → Passkey unlock) lets you open Vaultly on this device with Touch ID, Windows Hello or a security key instead of typing your master password. It is per device. Your master password always works as a fallback.')),
 
       guide('ext', 'laptop', 'Browser extension', 'Passkeys and autofill on any website', false,
-        p('The Vaultly extension for Chrome, Edge and Brave lets you create and use passkeys, fill passwords and fill authenticator codes right on the websites you use.'),
+        p('The Vaultly extension for Chrome, Edge, Brave and Firefox lets you create and use passkeys, fill passwords and fill authenticator codes right on the websites you use.'),
         h('div', { class: 'btn-row' }, h('a', { class: 'btn btn--primary btn--sm', href: 'install.html', target: '_blank', rel: 'noopener' }, icon('download', 14), 'Install the extension'))),
 
       guide('sync', 'refresh', 'Sync & offline', 'Using several devices', false,

@@ -324,7 +324,24 @@ const fresh = (o) => { const m = createMockBackend(Object.assign({ key: KEY }, o
   let libOk = true; try { execFileSync(process.execPath, [path.join(__dirname, '..', 'extension', 'build.js'), '--check'], { stdio: 'pipe' }); } catch (e) { libOk = false; }
   ok('extension/lib matches the shared web-app code (run: node extension/build.js)', libOk);
   let zipOk = true; try { execFileSync(process.execPath, [path.join(__dirname, '..', 'extension', 'pack.js'), '--check'], { stdio: 'pipe' }); } catch (e) { zipOk = false; }
-  ok('downloads/vaultly-extension.zip matches the extension folder (run: node extension/pack.js)', zipOk);
+  ok('downloads/*.zip (Chrome and Firefox) match the extension folder (run: node extension/pack.js)', zipOk);
+  { // Firefox manifest must stay in step with the Chrome one
+    const fs2 = require('fs'); const ext = path.join(__dirname, '..', 'extension');
+    const cm = JSON.parse(fs2.readFileSync(path.join(ext, 'manifest.json'), 'utf8'));
+    const fm = JSON.parse(fs2.readFileSync(path.join(ext, 'manifest.firefox.json'), 'utf8'));
+    const same = (k) => JSON.stringify(cm[k]) === JSON.stringify(fm[k]);
+    ok('firefox manifest: same version, name, content scripts, host permissions, icons, CSP and action as Chrome', ['version', 'name', 'content_scripts', 'host_permissions', 'icons', 'action', 'content_security_policy'].every(same));
+    ok('firefox manifest: Chrome permissions are all present (plus only clipboardWrite)', cm.permissions.every((x) => fm.permissions.includes(x)) && fm.permissions.filter((x) => !cm.permissions.includes(x)).every((x) => x === 'clipboardWrite'));
+    ok('firefox manifest: event page (background.scripts), no service_worker', Array.isArray(fm.background.scripts) && !fm.background.service_worker && !!cm.background.service_worker);
+    ok('chrome manifest has no gecko settings', !cm.browser_specific_settings);
+    const g = fm.browser_specific_settings && fm.browser_specific_settings.gecko;
+    ok('firefox manifest: gecko id and min version 128+ (MAIN-world content scripts)', !!g && /^[^@\s]+@[^@\s]+$/.test(g.id) && parseInt(g.strict_min_version, 10) >= 128);
+    const bg = fs2.readFileSync(path.join(ext, 'background.js'), 'utf8');
+    const imp = (bg.match(/importScripts\(([^)]*)\)/) || [, ''])[1].match(/'([^']+)'/g) || [];
+    const impFiles = imp.map((x) => x.slice(1, -1));
+    ok('firefox background.scripts = the importScripts list + background.js, in the same order', JSON.stringify(fm.background.scripts) === JSON.stringify(impFiles.concat('background.js')) && impFiles.length >= 8);
+    ok('every file the firefox manifest names exists', [].concat(fm.background.scripts, fm.action.default_popup, Object.values(fm.icons), ...fm.content_scripts.map((c) => c.js)).every((f) => fs2.existsSync(path.join(ext, f))));
+  }
 
   /* ========== importers: Bitwarden (with passkeys), 1Password .1pux, CSV, duplicates ========== */
   {

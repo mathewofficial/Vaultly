@@ -43,7 +43,7 @@ Open the old version (where the data lives) → download a backup. In this versi
 
 ## Browser extension
 
-`extension/` is a Chrome/Edge/Brave extension (Manifest V3) that uses your Vaultly account to create and use **passkeys**, and to autofill **passwords** and **authenticator codes** on any website. Users can follow the step-by-step page at `install.html` (it links `downloads/vaultly-extension.zip`; rebuild the zip with `node extension/pack.js` after changing the extension, and bump `version` in `extension/manifest.json`). See [extension/README.md](extension/README.md) for the security model, the security model and its limits.
+`extension/` is a Chrome/Edge/Brave/Firefox extension (Manifest V3; Firefox uses `manifest.firefox.json`) that uses your Vaultly account to create and use **passkeys**, and to autofill **passwords** and **authenticator codes** on any website. Users can follow the step-by-step page at `install.html` (it links `downloads/vaultly-extension.zip` and `downloads/vaultly-firefox.zip`; rebuild both with `node extension/pack.js` after changing the extension, and bump `version` in both `extension/manifest.json` and `extension/manifest.firefox.json`). See [extension/README.md](extension/README.md) for the security model and its limits. The Firefox build has not been run in a real Firefox yet.
 
 ## Features
 
